@@ -21,10 +21,34 @@ use crate::config;
 use crate::downloader::GossipRouter;
 use crate::types::{GossipMessage, GossipPeerManager};
 
-pub(crate) async fn download_gossip<L: Deref + Clone + Send + Sync + 'static>(persistence_sender: mpsc::Sender<GossipMessage>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedGossipCounts {
+	pub(crate) channel_announcements: u64,
+	pub(crate) channel_updates: u64,
+}
+
+pub(crate) fn is_caught_up(
+	iteration: u32,
+	new_message_count: u64,
+	previous_announcement_count: u64,
+	previous_update_count: u64,
+	current_update_count: u64,
+	cached: CachedGossipCounts,
+) -> bool {
+	// Snapshots require updates for both directions before including a channel.
+	iteration > 1
+		&& new_message_count < 20
+		&& previous_announcement_count.saturating_add(cached.channel_announcements) > 0
+		&& previous_update_count.saturating_add(cached.channel_updates) > 0
+		&& current_update_count.saturating_add(cached.channel_updates) > 1
+}
+
+pub(crate) async fn download_gossip<L: Deref + Clone + Send + Sync + 'static>(
+	persistence_sender: mpsc::Sender<GossipMessage>,
 	completion_sender: mpsc::Sender<()>,
 	network_graph: Arc<NetworkGraph<L>>,
 	logger: L,
+	cached: CachedGossipCounts,
 ) where L::Target: Logger {
 	let mut key = [42; 32];
 	let mut random_data = [43; 32];
@@ -118,9 +142,14 @@ pub(crate) async fn download_gossip<L: Deref + Clone + Send + Sync + 'static>(pe
 
 			let was_previously_caught_up_with_gossip = is_caught_up_with_gossip;
 			// TODO: make new message threshold (20) adjust based on connected peer count
-			// There must be two channel updates (one for each end) to generate
-			// a snapshot with information about the channel.
-			is_caught_up_with_gossip = new_message_count < 20 && previous_announcement_count > 0 && previous_update_count > 0 && counter.channel_updates > 1;
+			is_caught_up_with_gossip = is_caught_up(
+				i,
+				new_message_count,
+				previous_announcement_count,
+				previous_update_count,
+				counter.channel_updates,
+				cached,
+			);
 
 			if new_message_count > 0 {
 				latest_new_gossip_time = Instant::now();
@@ -199,4 +228,74 @@ async fn connect_peer<L: Deref + Clone + Send + Sync + 'static>(current_peer: (P
 
 	let success = receiver.recv().await.unwrap();
 	success
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn fresh_start() {
+		let cached = CachedGossipCounts::default();
+		assert!(!is_caught_up(1, 0, 1, 2, 2, cached));
+		assert!(!is_caught_up(2, 0, 1, 1, 1, cached));
+		assert!(!is_caught_up(2, 20, 1, 2, 2, cached));
+		assert!(is_caught_up(2, 19, 1, 2, 2, cached));
+		assert!(is_caught_up(2, 0, 1, 2, 2, cached));
+	}
+
+	#[test]
+	fn populated_cache_quiet_restart() {
+		for cached in [
+			CachedGossipCounts { channel_announcements: 1, channel_updates: 2 },
+			CachedGossipCounts { channel_announcements: 100, channel_updates: 200 },
+		] {
+			assert!(!is_caught_up(1, 0, 0, 0, 0, cached));
+			assert!(is_caught_up(2, 0, 0, 0, 0, cached));
+		}
+	}
+
+	#[test]
+	fn populated_cache_busy_backlog() {
+		let cached = CachedGossipCounts { channel_announcements: 100, channel_updates: 200 };
+		assert!(!is_caught_up(2, 20, 0, 0, 20, cached));
+		assert!(!is_caught_up(3, 50, 0, 20, 70, cached));
+		assert!(is_caught_up(4, 19, 0, 70, 89, cached));
+		assert!(is_caught_up(5, 0, 0, 89, 89, cached));
+	}
+
+	#[test]
+	fn empty_cache_matches_fresh_start() {
+		let cached = CachedGossipCounts { channel_announcements: 0, channel_updates: 0 };
+		assert!(!is_caught_up(2, 0, 0, 0, 0, cached));
+		assert!(!is_caught_up(2, 0, 1, 1, 1, cached));
+		assert!(is_caught_up(2, 19, 1, 2, 2, cached));
+	}
+
+	#[test]
+	fn half_populated_cache() {
+		let ann_and_one_update = CachedGossipCounts { channel_announcements: 1, channel_updates: 1 };
+		assert!(!is_caught_up(2, 0, 0, 0, 0, ann_and_one_update));
+		assert!(is_caught_up(2, 1, 0, 0, 1, ann_and_one_update));
+
+		let ann_only = CachedGossipCounts { channel_announcements: 1, channel_updates: 0 };
+		assert!(!is_caught_up(2, 0, 0, 0, 0, ann_only));
+		assert!(!is_caught_up(2, 1, 0, 0, 1, ann_only));
+		assert!(!is_caught_up(2, 2, 0, 0, 2, ann_only));
+		assert!(!is_caught_up(2, 0, 0, 1, 1, ann_only));
+		assert!(is_caught_up(2, 1, 0, 1, 2, ann_only));
+
+		let updates_only = CachedGossipCounts { channel_announcements: 0, channel_updates: 2 };
+		assert!(!is_caught_up(2, 0, 0, 0, 0, updates_only));
+		assert!(is_caught_up(2, 0, 1, 0, 0, updates_only));
+	}
+
+	#[test]
+	fn overflow_safety() {
+		let cached = CachedGossipCounts {
+			channel_announcements: u64::MAX,
+			channel_updates: u64::MAX,
+		};
+		assert!(is_caught_up(2, 0, u64::MAX, u64::MAX, u64::MAX, cached));
+	}
 }
