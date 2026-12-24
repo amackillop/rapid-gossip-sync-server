@@ -120,6 +120,10 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 			runtime.spawn(async move { persister.persist_gossip().await; });
 			Box::leak(Box::new(runtime));
 
+			// Prune stale channels before counting so expired cache entries cannot short-circuit catch-up.
+			self.network_graph.remove_stale_channels_and_tracking();
+
+			let mut cached_counts = tracking::CachedGossipCounts::default();
 			{
 				log_info!(self.logger, "Backfilling latest gossip from cached network graph…");
 				let graph = self.network_graph.read_only();
@@ -128,30 +132,23 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 						if let Some(funding) = chan.capacity_sats {
 							let gossip_msg = GossipMessage::ChannelAnnouncement(announcement.clone(), funding, None);
 							persistence_sender.send(gossip_msg).await.unwrap();
+							cached_counts.channel_announcements += 1;
 						}
 					}
 					if let Some(update) = chan.one_to_two.as_ref().map(|i| i.last_update_message.as_ref()).flatten() {
 						persistence_sender.send(GossipMessage::ChannelUpdate(update.clone(), None)).await.unwrap();
+						cached_counts.channel_updates += 1;
 					}
 					if let Some(update) = chan.two_to_one.as_ref().map(|i| i.last_update_message.as_ref()).flatten() {
 						persistence_sender.send(GossipMessage::ChannelUpdate(update.clone(), None)).await.unwrap();
+						cached_counts.channel_updates += 1;
 					}
 				}
 			}
 
 			log_info!(self.logger, "Starting gossip download");
 			tokio::spawn(tracking::download_gossip(persistence_sender, sync_completion_sender,
-				Arc::clone(&self.network_graph), self.logger.clone()));
-
-			let graph = Arc::clone(&self.network_graph);
-			let logger = self.logger.clone();
-			tokio::spawn(async move {
-				let mut intvl = tokio::time::interval(Duration::from_secs(60 * 10));
-				loop {
-					intvl.tick().await;
-					persist_network_graph(&logger, &*graph);
-				}
-			});
+				Arc::clone(&self.network_graph), self.logger.clone(), cached_counts));
 		} else {
 			sync_completion_sender.send(()).await.unwrap();
 		}
@@ -161,6 +158,26 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 			panic!("Sync failed!");
 		}
 		log_info!(self.logger, "Initial sync complete!");
+
+		if config::DOWNLOAD_NEW_GOSSIP {
+			let graph = Arc::clone(&self.network_graph);
+			let logger = self.logger.clone();
+			// Persist before snapshotting and defer the periodic tick so only one writer touches the cache file.
+			tokio::task::spawn_blocking(move || persist_network_graph(&logger, &*graph)).await.unwrap();
+
+			let graph = Arc::clone(&self.network_graph);
+			let logger = self.logger.clone();
+			tokio::spawn(async move {
+				let period = Duration::from_secs(60 * 10);
+				let mut intvl = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+				loop {
+					intvl.tick().await;
+					let graph = Arc::clone(&graph);
+					let logger = logger.clone();
+					tokio::task::spawn_blocking(move || persist_network_graph(&logger, &*graph)).await.unwrap();
+				}
+			});
+		}
 
 		// start the gossip snapshotting service
 		Snapshotter::new(Arc::clone(&self.network_graph), self.logger.clone()).snapshot_gossip().await;
