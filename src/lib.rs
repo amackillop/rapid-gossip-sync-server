@@ -44,6 +44,7 @@ mod config;
 mod hex_utils;
 mod verifier;
 
+pub mod pruning;
 pub mod types;
 
 #[cfg(test)]
