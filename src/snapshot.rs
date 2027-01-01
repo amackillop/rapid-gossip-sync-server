@@ -574,6 +574,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				if pruning_enabled {
 					self.log_pruning_warnings(
 						&stats,
+						selection.unmatched_pinned_nodes,
 						selection.pinned_channels_candidate,
 						selection.pinned_channels_induced,
 					);
@@ -661,6 +662,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 	fn log_pruning_warnings(
 		&self,
 		stats: &SnapshotStats,
+		unmatched_pinned_nodes: usize,
 		pinned_channels_candidate: usize,
 		pinned_channels_induced: usize,
 	) {
@@ -674,19 +676,32 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				stats.candidate_channels
 			);
 		}
-		if !self.pruning_config.pinned_nodes.is_empty() && stats.pinned_channels == 0 {
-			if pinned_channels_candidate == 0 {
+		let pinned_nodes_len = self.pruning_config.pinned_nodes.len();
+		if unmatched_pinned_nodes > 0 {
+			if unmatched_pinned_nodes == pinned_nodes_len {
 				log_warn!(
 					self.logger,
 					"Configured {} pinned node(s) matched zero public bidirectional channels",
-					self.pruning_config.pinned_nodes.len()
+					pinned_nodes_len
 				);
 			} else {
 				log_warn!(
 					self.logger,
-					"Configured {} pinned node(s) kept 0 of {} matched public bidirectional channel(s)",
-					self.pruning_config.pinned_nodes.len(),
-					pinned_channels_candidate
+					"{} of {} configured pinned node(s) matched zero public bidirectional channels",
+					unmatched_pinned_nodes,
+					pinned_nodes_len
+				);
+			}
+		}
+		if pinned_channels_induced < pinned_channels_candidate {
+			if let Some(max_nodes) = self.pruning_config.max_nodes {
+				log_warn!(
+					self.logger,
+					"Stage 1 node cap (max_nodes={}) dropped {} of {} matched pinned channel(s) ({} induced)",
+					max_nodes,
+					pinned_channels_candidate - pinned_channels_induced,
+					pinned_channels_candidate,
+					pinned_channels_induced
 				);
 			}
 		}

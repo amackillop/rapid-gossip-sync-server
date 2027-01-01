@@ -2847,14 +2847,45 @@ async fn test_pruning_summary_and_warning_logs() {
 		1,
 	);
 
-	// 3. Pinned node 1 has 2 induced pinned channels with max_channels = 1 -> cap-overflow WARN.
+	// 3. Partial unmatched pin (1 matched, 1 unmatched) -> partial unmatched-pin WARN.
+	let mut partial_unmatched_cfg = crate::pruning::PruningConfig {
+		max_channels: Some(2),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	partial_unmatched_cfg.pinned_nodes.insert(test_node_id(1));
+	partial_unmatched_cfg.pinned_nodes.insert(test_node_id(77));
+	Snapshotter::with_pruning(network_graph.clone(), logger.clone(), partial_unmatched_cfg)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1 + 2 * SLOT_3H)
+		.await;
+	logger.assert_log_contains(
+		"rapid_gossip_sync_server::snapshot",
+		"1 of 2 configured pinned node(s) matched zero public bidirectional channels",
+		1,
+	);
+
+	// 4. Stage 1 max_nodes=2 drops one pinned counterparty of node 1 -> Stage 1 truncation WARN.
+	let mut stage1_trunc_cfg = crate::pruning::PruningConfig {
+		max_nodes: Some(2),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	stage1_trunc_cfg.pinned_nodes.insert(test_node_id(1));
+	Snapshotter::with_pruning(network_graph.clone(), logger.clone(), stage1_trunc_cfg)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1 + 3 * SLOT_3H)
+		.await;
+	logger.assert_log_contains(
+		"rapid_gossip_sync_server::snapshot",
+		"Stage 1 node cap (max_nodes=2) dropped 1 of 2 matched pinned channel(s) (1 induced)",
+		1,
+	);
+
+	// 5. Pinned node 1 has 2 induced pinned channels with max_channels = 1 -> cap-overflow WARN.
 	let mut overflow_cfg = crate::pruning::PruningConfig {
 		max_channels: Some(1),
 		..crate::pruning::PruningConfig::unbounded()
 	};
 	overflow_cfg.pinned_nodes.insert(test_node_id(1));
 	Snapshotter::with_pruning(network_graph.clone(), logger.clone(), overflow_cfg)
-		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1 + 2 * SLOT_3H)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1 + 4 * SLOT_3H)
 		.await;
 	logger.assert_log_contains(
 		"rapid_gossip_sync_server::snapshot",

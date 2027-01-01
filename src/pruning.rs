@@ -359,6 +359,8 @@ pub struct PrunedSelection {
 	pub candidate_channels: usize,
 	/// Distinct endpoints in `candidates` before `min_capacity_sats` filtering.
 	pub candidate_nodes: usize,
+	/// Configured pinned nodes with zero incident channels in `candidates`.
+	pub unmatched_pinned_nodes: usize,
 	pub pinned_channels_candidate: usize,
 	/// Pinned channels whose endpoints both survived Stage 1.
 	pub pinned_channels_induced: usize,
@@ -622,6 +624,11 @@ pub fn select_pruned_graph(
 	}
 
 	let candidate_nodes = all_candidate_nodes.len();
+	let unmatched_pinned_nodes = config
+		.pinned_nodes
+		.iter()
+		.filter(|node_id| !all_candidate_nodes.contains(node_id))
+		.count();
 	let v_cand = select_candidate_nodes(&post_floor_channels, config, prev);
 	let (selected_eval, pinned_channels_induced) =
 		select_induced_channels(post_floor_channels, &v_cand, config.max_channels);
@@ -703,6 +710,7 @@ pub fn select_pruned_graph(
 		},
 		candidate_channels,
 		candidate_nodes,
+		unmatched_pinned_nodes,
 		pinned_channels_candidate,
 		pinned_channels_induced,
 		pinned_channels_kept,
@@ -2013,10 +2021,119 @@ mod tests {
 			assert_eq!(sel.evicted_channels, expected_evicted_ch);
 			assert_eq!(sel.entered_nodes, expected_entered_nodes);
 			assert_eq!(sel.evicted_nodes, expected_evicted_nodes);
+			assert!(sel.unmatched_pinned_nodes <= config.pinned_nodes.len());
 			assert!(sel.pinned_channels_induced <= sel.pinned_channels_candidate);
 			assert!(sel.pinned_channels_kept <= sel.pinned_channels_induced);
 
 			prev = sel.next_state;
 		}
+	}
+
+	#[test]
+	fn unmatched_pinned_nodes_counts_configured_pins_without_candidate_channels() {
+		let n0 = test_node(0);
+		let n1 = test_node(1);
+		let n2 = test_node(2);
+		let n3 = test_node(3);
+
+		let candidates = vec![chan(10, n0, n1, 1_000_000)];
+		let mut config = PruningConfig {
+			max_channels: Some(5),
+			..PruningConfig::unbounded()
+		};
+		config.pinned_nodes.insert(n0);
+		config.pinned_nodes.insert(n2);
+
+		let sel = select_pruned_graph(
+			&candidates,
+			&HashSet::new(),
+			&config,
+			&PreviousPrunedState::default(),
+			10_800,
+			10_800,
+			true,
+		);
+		assert_eq!(sel.unmatched_pinned_nodes, 1);
+		assert_eq!(sel.pinned_channels_candidate, 1);
+		assert_eq!(sel.pinned_channels_induced, 1);
+		assert_eq!(sel.pinned_channels_kept, 1);
+
+		let mut all_unmatched = PruningConfig {
+			max_channels: Some(5),
+			..PruningConfig::unbounded()
+		};
+		all_unmatched.pinned_nodes.insert(n2);
+		all_unmatched.pinned_nodes.insert(n3);
+		let sel_none = select_pruned_graph(
+			&candidates,
+			&HashSet::new(),
+			&all_unmatched,
+			&PreviousPrunedState::default(),
+			10_800,
+			10_800,
+			true,
+		);
+		assert_eq!(sel_none.unmatched_pinned_nodes, 2);
+		assert_eq!(sel_none.pinned_channels_candidate, 0);
+	}
+
+	#[test]
+	fn stage1_max_nodes_pinned_truncation_partial_and_total() {
+		let p1 = test_node(10);
+		let p2 = test_node(11);
+		let a = test_node(12);
+		let b = test_node(13);
+
+		// Partial loss: 1 pinned node with 2 counterparties under max_nodes=2 keeps 1 pinned channel.
+		let partial_candidates = vec![
+			chan(100, p1, a, 2_000_000),
+			chan(101, p1, b, 1_000_000),
+		];
+		let mut partial_cfg = PruningConfig {
+			max_nodes: Some(2),
+			..PruningConfig::unbounded()
+		};
+		partial_cfg.pinned_nodes.insert(p1);
+		let sel_partial = select_pruned_graph(
+			&partial_candidates,
+			&HashSet::new(),
+			&partial_cfg,
+			&PreviousPrunedState::default(),
+			10_800,
+			10_800,
+			true,
+		);
+		assert_eq!(sel_partial.unmatched_pinned_nodes, 0);
+		assert_eq!(sel_partial.pinned_channels_candidate, 2);
+		assert_eq!(sel_partial.pinned_channels_induced, 1);
+		assert_eq!(sel_partial.pinned_channels_kept, 1);
+		assert_eq!(sel_partial.selected_channels, vec![100]);
+
+		// Total Stage 1 loss: 2 pinned nodes without an edge between them under max_nodes=2
+		// consume both Stage 1 slots, dropping both pinned counterparties and keeping 0 channels.
+		let total_candidates = vec![
+			chan(200, p1, a, 2_000_000),
+			chan(201, p2, b, 1_500_000),
+		];
+		let mut total_cfg = PruningConfig {
+			max_nodes: Some(2),
+			..PruningConfig::unbounded()
+		};
+		total_cfg.pinned_nodes.insert(p1);
+		total_cfg.pinned_nodes.insert(p2);
+		let sel_total = select_pruned_graph(
+			&total_candidates,
+			&HashSet::new(),
+			&total_cfg,
+			&PreviousPrunedState::default(),
+			10_800,
+			10_800,
+			true,
+		);
+		assert_eq!(sel_total.unmatched_pinned_nodes, 0);
+		assert_eq!(sel_total.pinned_channels_candidate, 2);
+		assert_eq!(sel_total.pinned_channels_induced, 0);
+		assert_eq!(sel_total.pinned_channels_kept, 0);
+		assert!(sel_total.selected_channels.is_empty());
 	}
 }
