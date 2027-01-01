@@ -1312,15 +1312,56 @@ fn wire_header_timestamp(blob: &[u8]) -> u32 {
 }
 
 fn v2_wire_node_id_count(blob: &[u8]) -> u32 {
-	use lightning::util::ser::Readable;
+	v2_wire_summary(blob).node_id_count
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct V2WireSummary {
+	header_timestamp: u32,
+	node_id_count: u32,
+	announcement_count: u32,
+	update_count: u32,
+}
+
+fn v2_wire_summary(blob: &[u8]) -> V2WireSummary {
+	use lightning::util::ser::{BigSize, Readable};
 	assert!(blob.len() >= 45, "v2 RGS blob shorter than header: {}", blob.len());
 	assert_eq!(&blob[0..4], &[76, 68, 75, 2]);
+	let header_timestamp = wire_header_timestamp(blob);
 	let mut cursor = bitcoin::io::Cursor::new(&blob[40..]);
 	let default_feature_count = u8::read(&mut cursor).unwrap();
 	for _ in 0..default_feature_count {
 		let _ = NodeFeatures::read(&mut cursor).unwrap();
 	}
-	u32::read(&mut cursor).unwrap()
+	let node_id_count = u32::read(&mut cursor).unwrap();
+	for _ in 0..node_id_count {
+		let mut pk = [0u8; 33];
+		bitcoin::io::Read::read_exact(&mut cursor, &mut pk).unwrap();
+		let flags = pk[0];
+		if flags & (1 << 2) != 0 {
+			let addr_count = u8::read(&mut cursor).unwrap();
+			for _ in 0..addr_count {
+				let len = u8::read(&mut cursor).unwrap() as usize;
+				let mut buf = vec![0u8; len];
+				bitcoin::io::Read::read_exact(&mut cursor, &mut buf).unwrap();
+			}
+		}
+		if ((flags >> 3) & 0b111) == 7 {
+			let _ = NodeFeatures::read(&mut cursor).unwrap();
+		}
+	}
+	let announcement_count = u32::read(&mut cursor).unwrap();
+	for _ in 0..announcement_count {
+		let _ = ChannelFeatures::read(&mut cursor).unwrap();
+		let _ = BigSize::read(&mut cursor).unwrap(); // scid delta
+		let _ = BigSize::read(&mut cursor).unwrap(); // node_id_1 index
+		let node_id_2_index = BigSize::read(&mut cursor).unwrap();
+		if node_id_2_index.0 & (1 << 63) != 0 {
+			let _ = Vec::<u8>::read(&mut cursor).unwrap(); // extra funding_sats data
+		}
+	}
+	let update_count = u32::read(&mut cursor).unwrap();
+	V2WireSummary { header_timestamp, node_id_count, announcement_count, update_count }
 }
 
 fn make_node_announcement(
@@ -1520,6 +1561,10 @@ async fn test_pruning_unpruned_byte_identical_and_no_tables() {
 	assert!(!report.force_restamp_all);
 	assert!(!report.stats.pruning_enabled);
 	assert!(!report.stats.drain_active);
+	assert!(!report.stats.dual_endpoints);
+	assert_eq!(report.stats.legacy_v2_drain_at, None);
+	assert!(!std::path::Path::new(&format!("{}/symlinks/v2/pruned", cache_path)).exists());
+	assert!(!std::path::Path::new(&format!("{}/snapshots/v2/pruned", cache_path)).exists());
 	assert_eq!(report.stats.candidate_channels, 3);
 	assert_eq!(report.stats.kept_channels, 3);
 	assert_eq!(report.stats.candidate_nodes, 6);
@@ -1607,6 +1652,8 @@ async fn test_pruning_caps_steady_state_and_omits_pruned_nodes() {
 		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1)
 		.await;
 	assert!(report1.force_restamp_all);
+	assert!(report1.stats.dual_endpoints);
+	assert_eq!(report1.stats.legacy_v2_drain_at, None);
 	assert_eq!(report1.stats.kept_channels, 2);
 	assert_eq!(report1.stats.kept_nodes, 3);
 	assert_eq!(report1.stats.entered_channels, 0);
@@ -1617,13 +1664,53 @@ async fn test_pruning_caps_steady_state_and_omits_pruned_nodes() {
 		.await;
 	assert!(report2.db_matches_published);
 	assert!(!report2.force_restamp_all);
+	assert!(report2.stats.dual_endpoints);
 
+	// Both /v2/<ref_ts>.bin and /v2/pruned/<ref_ts>.bin resolve to valid empty_delta.lngossip.
+	let dummy_v2_link = format!("{}/symlinks/v2/{}.bin", cache_path, r2);
+	let dummy_pruned_link = format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r2);
+	assert_eq!(
+		fs::read_link(&dummy_v2_link).unwrap().to_string_lossy(),
+		"../../snapshots/v2/empty_delta.lngossip"
+	);
+	assert_eq!(
+		fs::read_link(&dummy_pruned_link).unwrap().to_string_lossy(),
+		"../../../snapshots/v2/pruned/empty_delta.lngossip"
+	);
+	let dummy_v2 = fs::read(&dummy_v2_link).unwrap();
+	let dummy_pruned = fs::read(&dummy_pruned_link).unwrap();
+	assert_eq!(dummy_v2, dummy_pruned);
+	assert_eq!(wire_header_timestamp(&dummy_pruned), r2 as u32);
+
+	// Unpruned /v2/0.bin and v1 /0.bin both contain all 4 channels and all 6 nodes.
+	let full_client_logger = Arc::new(TestLogger::with_id("client_full".to_string()));
+	let full_v1_graph = NetworkGraph::new(Network::Bitcoin, full_client_logger.clone());
+	RapidGossipSync::new(&full_v1_graph, full_client_logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/0.bin", cache_path)).unwrap(), Some(r2))
+		.unwrap();
+	assert_eq!(full_v1_graph.read_only().channels().len(), 4);
+
+	let full_client_graph = NetworkGraph::new(Network::Bitcoin, full_client_logger.clone());
+	let full_rgs = RapidGossipSync::new(&full_client_graph, full_client_logger.clone());
+	let full_unpruned_v2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	assert_eq!(v2_wire_node_id_count(&full_unpruned_v2), 6);
+	full_rgs.update_network_graph_no_std(&full_unpruned_v2, Some(r2)).unwrap();
+	{
+		let ro = full_client_graph.read_only();
+		assert_eq!(ro.channels().len(), 4);
+		for scid in [201u64, 202, 203, 204] {
+			assert!(ro.channel(scid).is_some(), "unpruned /v2 must include channel {}", scid);
+		}
+		assert_eq!(ro.nodes().len(), 6);
+	}
+
+	// Pruned /v2/pruned/0.bin obeys max_nodes=3 / max_channels=3 -> keeps 2 channels and 3 nodes.
 	let client_logger = Arc::new(TestLogger::with_id("client_caps".to_string()));
 	let client_graph = NetworkGraph::new(Network::Bitcoin, client_logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, client_logger.clone());
-	let full_v2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
-	assert_eq!(v2_wire_node_id_count(&full_v2), 3);
-	let synced_ts = rgs.update_network_graph_no_std(&full_v2, Some(r2)).unwrap();
+	let full_v2_pruned = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
+	assert_eq!(v2_wire_node_id_count(&full_v2_pruned), 3);
+	let synced_ts = rgs.update_network_graph_no_std(&full_v2_pruned, Some(r2)).unwrap();
 	assert!(synced_ts <= r2 as u32);
 	{
 		let ro = client_graph.read_only();
@@ -1671,15 +1758,37 @@ async fn test_pruning_caps_steady_state_and_omits_pruned_nodes() {
 	logger.assert_log_contains(
 		"rapid_gossip_sync_server::snapshot",
 		&format!(
-			"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (1 messages, 0 announcements, 1 updates (0 full, 1 incremental))",
-			r3, SLOT_3H, r2
+			"Persisting {}-second pruned snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (1 messages, 0 announcements, 1 updates (0 full, 1 incremental))",
+			SLOT_3H, r3, SLOT_3H, r2
+		),
+		1,
+	);
+	logger.assert_log_contains(
+		"rapid_gossip_sync_server::snapshot",
+		&format!(
+			"Persisting {}-second snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (2 messages, 0 announcements, 2 updates (0 full, 2 incremental))",
+			SLOT_3H, r3, SLOT_3H, r2
 		),
 		1,
 	);
 
-	let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r2)).unwrap();
-	assert_eq!(v2_wire_node_id_count(&delta_v2), 0);
-	rgs.update_network_graph_no_std(&delta_v2, Some(r3)).unwrap();
+	// Unpruned delta delivers both 201 and 204 updates plus node 5 update.
+	let delta_v2_unpruned = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r2)).unwrap();
+	full_rgs.update_network_graph_no_std(&delta_v2_unpruned, Some(r3)).unwrap();
+	{
+		let ro = full_client_graph.read_only();
+		assert_eq!(ro.channel(201).unwrap().one_to_two.as_ref().unwrap().fees.base_msat, 777);
+		assert_eq!(ro.channel(204).unwrap().one_to_two.as_ref().unwrap().fees.base_msat, 888);
+		assert_eq!(
+			ro.node(&test_node_id(5)).unwrap().announcement_info.as_ref().unwrap().features(),
+			&NodeFeatures::from_be_bytes(vec![99])
+		);
+	}
+
+	// Pruned delta omits 204 and node 5 completely.
+	let delta_v2_pruned = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r2)).unwrap();
+	assert_eq!(v2_wire_node_id_count(&delta_v2_pruned), 0);
+	rgs.update_network_graph_no_std(&delta_v2_pruned, Some(r3)).unwrap();
 	{
 		let ro = client_graph.read_only();
 		assert_eq!(ro.channels().len(), 2);
@@ -1730,9 +1839,16 @@ async fn test_pruning_channel_reentry_without_new_updates() {
 		.await;
 	assert!(report1.force_restamp_all);
 
+	// Unpruned /v2/0.bin already contains 303 while /v2/pruned/0.bin omits it.
+	let unpruned_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&unpruned_graph, logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap(), Some(r1))
+		.unwrap();
+	assert!(unpruned_graph.read_only().channel(303).is_some());
+
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_v2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	let full_v2 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
 	rgs.update_network_graph_no_std(&full_v2, Some(r1)).unwrap();
 	assert!(client_graph.read_only().channel(303).is_none());
 
@@ -1747,7 +1863,7 @@ async fn test_pruning_channel_reentry_without_new_updates() {
 	assert_eq!(report2.stats.entered_channels, 1);
 	assert_eq!(report2.stats.evicted_channels, 1);
 
-	let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r1)).unwrap();
+	let delta_v2 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r1)).unwrap();
 	assert_eq!(wire_header_timestamp(&delta_v2), r2 as u32);
 	let applied_ts = rgs.update_network_graph_no_std(&delta_v2, Some(r2)).unwrap();
 	assert_eq!(applied_ts, r2 as u32);
@@ -1800,7 +1916,7 @@ async fn test_pruning_late_node_announcement_node_only_delta() {
 
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_v2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	let full_v2 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
 	rgs.update_network_graph_no_std(&full_v2, Some(r2)).unwrap();
 	assert!(client_graph.read_only().node(&test_node_id(1)).unwrap().announcement_info.is_none());
 
@@ -1827,13 +1943,13 @@ async fn test_pruning_late_node_announcement_node_only_delta() {
 	logger.assert_log_contains(
 		"rapid_gossip_sync_server::snapshot",
 		&format!(
-			"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (0 messages, 0 announcements, 0 updates (0 full, 0 incremental))",
-			r3, SLOT_3H, r2
+			"Persisting {}-second pruned snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (0 messages, 0 announcements, 0 updates (0 full, 0 incremental))",
+			SLOT_3H, r3, SLOT_3H, r2
 		),
 		1,
 	);
 
-	let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r2)).unwrap();
+	let delta_v2 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r2)).unwrap();
 	assert_eq!(wire_header_timestamp(&delta_v2), r3 as u32);
 	let applied_ts = rgs.update_network_graph_no_std(&delta_v2, Some(r3)).unwrap();
 	assert_eq!(applied_ts, r3 as u32);
@@ -1899,9 +2015,15 @@ async fn test_pruning_coarsened_bucket_reentry() {
 		.await;
 	assert!(!rep_m9.force_restamp_all);
 
+	let unpruned_at_m9_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&unpruned_at_m9_graph, logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap(), Some(r_m9))
+		.unwrap();
+	assert!(unpruned_at_m9_graph.read_only().channel(503).is_some());
+
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_at_m9 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	let full_at_m9 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
 	rgs.update_network_graph_no_std(&full_at_m9, Some(r_m9)).unwrap();
 	assert!(client_graph.read_only().channel(503).is_none());
 
@@ -1924,11 +2046,12 @@ async fn test_pruning_coarsened_bucket_reentry() {
 	assert!(!rep_end.force_restamp_all);
 
 	// Client synced at R-9h fetches (R-9h).bin, which maps to the coarsened 12h bucket (T_scope = R-12h).
-	let bucket_symlink = format!("{}/symlinks/v2/{}.bin", cache_path, r_m9);
+	let bucket_symlink = format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r_m9);
 	let target = fs::read_link(&bucket_symlink).unwrap();
 	assert!(
-		target.to_string_lossy().contains(&format!("range:{}-scope", 4 * SLOT_3H)),
-		"expected 12h bucket, got {:?}",
+		target.to_string_lossy().starts_with("../../../snapshots/v2/pruned/")
+			&& target.to_string_lossy().contains(&format!("range:{}-scope", 4 * SLOT_3H)),
+		"expected 12h pruned bucket, got {:?}",
 		target
 	);
 
@@ -1973,7 +2096,7 @@ async fn test_pruning_same_slot_restart_delivers_new_entry() {
 
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_v2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	let full_v2 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
 	rgs.update_network_graph_no_std(&full_v2, Some(r1)).unwrap();
 	assert!(client_graph.read_only().channel(603).is_none());
 
@@ -1994,7 +2117,7 @@ async fn test_pruning_same_slot_restart_delivers_new_entry() {
 	assert!(rep_next.db_matches_published);
 	assert!(!rep_next.force_restamp_all);
 
-	let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r1)).unwrap();
+	let delta_v2 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r1)).unwrap();
 	rgs.update_network_graph_no_std(&delta_v2, Some(r2)).unwrap();
 	let ro = client_graph.read_only();
 	let ch603 = ro.channel(603).expect("same-slot entry 603 must be delivered at next slot");
@@ -2041,13 +2164,16 @@ async fn test_pruning_backward_clock_step_and_future_seen_clamp() {
 		.await;
 	assert!(!rep_18.force_restamp_all);
 
-	// Client syncs at 18:00: sees 701 and 702, misses 703; wire header clamped to 18:00.
+	// Pruned client syncs at 18:00: sees 701 and 702, misses 703; wire header clamped to 18:00.
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_18 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	let full_18 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
 	assert_eq!(wire_header_timestamp(&full_18), r_18 as u32);
 	rgs.update_network_graph_no_std(&full_18, Some(r_18)).unwrap();
 	assert!(client_graph.read_only().channel(703).is_none());
+
+	let unpruned_18 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	assert_eq!(wire_header_timestamp(&unpruned_18), r_18 as u32);
 
 	// Clock steps backward 9h to 09:00; 702 drops out so 703 re-enters with stamp_ts = 18:00.
 	network_graph.channel_failed_permanent(702);
@@ -2058,8 +2184,8 @@ async fn test_pruning_backward_clock_step_and_future_seen_clamp() {
 	assert!(rep_09.force_restamp_all);
 	assert_eq!(rep_09.max_published_reference, r_18 as i64);
 
-	let full_09 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
-	let delta_09 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r_09 - SLOT_3H)).unwrap();
+	let full_09 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
+	let delta_09 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r_09 - SLOT_3H)).unwrap();
 	assert_eq!(wire_header_timestamp(&full_09), r_09 as u32);
 	assert_eq!(wire_header_timestamp(&delta_09), r_09 as u32);
 
@@ -2075,7 +2201,7 @@ async fn test_pruning_backward_clock_step_and_future_seen_clamp() {
 	}
 
 	// Client synced at 18:00 fetches 18:00.bin at 21:00 and receives 703!
-	let delta_from_18 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r_18)).unwrap();
+	let delta_from_18 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r_18)).unwrap();
 	assert_eq!(wire_header_timestamp(&delta_from_18), r_21 as u32);
 	rgs.update_network_graph_no_std(&delta_from_18, Some(r_21)).unwrap();
 	let ro = client_graph.read_only();
@@ -2130,19 +2256,21 @@ async fn test_pruning_publish_mismatch_and_pitr_recovery() {
 		.await;
 	assert!(rep_pitr.force_restamp_all);
 
-	let fresh_client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
-	let fresh_rgs = RapidGossipSync::new(&fresh_client_graph, logger.clone());
-	let full_v2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
-	fresh_rgs.update_network_graph_no_std(&full_v2, Some(now)).unwrap();
-	let fresh_ro = fresh_client_graph.read_only();
-	let n1_info = fresh_ro
-		.node(&test_node_id(1))
-		.unwrap()
-		.announcement_info
-		.as_ref()
-		.expect("T=0 full sync must preserve v2 node details even when node_announcements table lacks the row");
-	assert_eq!(n1_info.features(), &feat1);
-	assert_eq!(n1_info.addresses(), &[addr1]);
+	for variant in ["v2", "v2/pruned"] {
+		let fresh_client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
+		let fresh_rgs = RapidGossipSync::new(&fresh_client_graph, logger.clone());
+		let full_v2 = fs::read(format!("{}/symlinks/{}/0.bin", cache_path, variant)).unwrap();
+		fresh_rgs.update_network_graph_no_std(&full_v2, Some(now)).unwrap();
+		let fresh_ro = fresh_client_graph.read_only();
+		let n1_info = fresh_ro
+			.node(&test_node_id(1))
+			.unwrap()
+			.announcement_info
+			.as_ref()
+			.expect("T=0 full sync must preserve v2 node details even when node_announcements table lacks the row");
+		assert_eq!(n1_info.features(), &feat1);
+		assert_eq!(n1_info.addresses(), &[addr1.clone()]);
+	}
 
 	// Step one steady cycle before each recovery case so 801's stamp is strictly older than prev_slot.
 	now += SLOT_3H;
@@ -2161,7 +2289,7 @@ async fn test_pruning_publish_mismatch_and_pitr_recovery() {
 	{
 		let delta_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
 		let delta_rgs = RapidGossipSync::new(&delta_client, logger.clone());
-		let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, prev_slot_c)).unwrap();
+		let delta_v2 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, prev_slot_c)).unwrap();
 		assert_eq!(wire_header_timestamp(&delta_v2), now as u32);
 		delta_rgs.update_network_graph_no_std(&delta_v2, Some(now)).unwrap();
 		assert!(delta_client.read_only().channel(801).is_some());
@@ -2186,7 +2314,7 @@ async fn test_pruning_publish_mismatch_and_pitr_recovery() {
 	{
 		let delta_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
 		let delta_rgs = RapidGossipSync::new(&delta_client, logger.clone());
-		let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, prev_slot_d)).unwrap();
+		let delta_v2 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, prev_slot_d)).unwrap();
 		assert_eq!(wire_header_timestamp(&delta_v2), now as u32);
 		delta_rgs.update_network_graph_no_std(&delta_v2, Some(now)).unwrap();
 		assert!(delta_client.read_only().channel(801).is_some());
@@ -2208,7 +2336,7 @@ async fn test_pruning_publish_mismatch_and_pitr_recovery() {
 	{
 		let delta_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
 		let delta_rgs = RapidGossipSync::new(&delta_client, logger.clone());
-		let delta_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, prev_slot_e)).unwrap();
+		let delta_v2 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, prev_slot_e)).unwrap();
 		assert_eq!(wire_header_timestamp(&delta_v2), now as u32);
 		delta_rgs.update_network_graph_no_std(&delta_v2, Some(now)).unwrap();
 		assert!(delta_client.read_only().channel(801).is_some());
@@ -2288,19 +2416,35 @@ async fn test_pruning_managed_reminders_use_captured_enabled_flags() {
 	logger.assert_log_contains(
 		"rapid_gossip_sync_server::snapshot",
 		&format!(
-			"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (2 messages, 0 announcements, 2 updates (0 full, 2 incremental))",
+			"Persisting {}-second pruned snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (2 messages, 0 announcements, 2 updates (0 full, 2 incremental))",
+			SLOT_3H,
 			day5_midnight,
 			SLOT_3H,
 			day5_midnight - SLOT_3H
 		),
 		1,
 	);
-	let reminder_v2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, day5_midnight - SLOT_3H)).unwrap();
-	rgs.update_network_graph_no_std(&reminder_v2, Some(day5_midnight)).unwrap();
-	let ro = client_graph.read_only();
-	let ch = ro.channel(901).unwrap();
-	assert!(ch.one_to_two.as_ref().unwrap().enabled);
-	assert!(!ch.two_to_one.as_ref().unwrap().enabled);
+	logger.assert_log_contains(
+		"rapid_gossip_sync_server::snapshot",
+		&format!(
+			"Persisting {}-second snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (2 messages, 0 announcements, 2 updates (0 full, 2 incremental))",
+			SLOT_3H,
+			day5_midnight,
+			SLOT_3H,
+			day5_midnight - SLOT_3H
+		),
+		1,
+	);
+	for variant in ["v2", "v2/pruned"] {
+		let reminder_v2 =
+			fs::read(format!("{}/symlinks/{}/{}.bin", cache_path, variant, day5_midnight - SLOT_3H))
+				.unwrap();
+		rgs.update_network_graph_no_std(&reminder_v2, Some(day5_midnight)).unwrap();
+		let ro = client_graph.read_only();
+		let ch = ro.channel(901).unwrap();
+		assert!(ch.one_to_two.as_ref().unwrap().enabled);
+		assert!(!ch.two_to_one.as_ref().unwrap().enabled);
+	}
 
 	clean_test_db().await;
 }
@@ -2327,17 +2471,463 @@ async fn refresh_channel_keepalive<L: std::ops::Deref + Clone + Send + Sync + 's
 	tokio::task::spawn_blocking(move || drop(persister)).await.unwrap();
 }
 
+fn assert_network_graphs_equivalent<L: std::ops::Deref>(
+	actual: &NetworkGraph<L>,
+	expected: &NetworkGraph<L>,
+	context: &str,
+) where
+	L::Target: lightning::util::logger::Logger,
+{
+	let ro_actual = actual.read_only();
+	let ro_expected = expected.read_only();
+
+	let actual_scids: std::collections::BTreeSet<u64> =
+		ro_actual.channels().unordered_iter().map(|(&scid, _)| scid).collect();
+	let expected_scids: std::collections::BTreeSet<u64> =
+		ro_expected.channels().unordered_iter().map(|(&scid, _)| scid).collect();
+	assert_eq!(actual_scids, expected_scids, "{}: channel SCID sets differ", context);
+
+	for scid in expected_scids {
+		let ch_a = ro_actual.channel(scid).unwrap();
+		let ch_e = ro_expected.channel(scid).unwrap();
+		assert_eq!(ch_a.node_one, ch_e.node_one, "{}: scid {} node_one", context, scid);
+		assert_eq!(ch_a.node_two, ch_e.node_two, "{}: scid {} node_two", context, scid);
+		assert_eq!(
+			ch_a.capacity_sats, ch_e.capacity_sats,
+			"{}: scid {} capacity_sats",
+			context, scid
+		);
+		for (dir_name, dir_a, dir_e) in [
+			("one_to_two", ch_a.one_to_two.as_ref(), ch_e.one_to_two.as_ref()),
+			("two_to_one", ch_a.two_to_one.as_ref(), ch_e.two_to_one.as_ref()),
+		] {
+			match (dir_a, dir_e) {
+				(Some(a), Some(e)) => {
+					assert_eq!(a.enabled, e.enabled, "{}: scid {} {} enabled", context, scid, dir_name);
+					assert_eq!(a.cltv_expiry_delta, e.cltv_expiry_delta, "{}: scid {} {} cltv", context, scid, dir_name);
+					assert_eq!(a.htlc_minimum_msat, e.htlc_minimum_msat, "{}: scid {} {} htlc_min", context, scid, dir_name);
+					assert_eq!(a.htlc_maximum_msat, e.htlc_maximum_msat, "{}: scid {} {} htlc_max", context, scid, dir_name);
+					assert_eq!(a.fees.base_msat, e.fees.base_msat, "{}: scid {} {} fee_base", context, scid, dir_name);
+					assert_eq!(a.fees.proportional_millionths, e.fees.proportional_millionths, "{}: scid {} {} fee_prop", context, scid, dir_name);
+				}
+				(None, None) => {}
+				_ => panic!("{}: scid {} {} presence mismatch", context, scid, dir_name),
+			}
+		}
+	}
+
+	let actual_nodes: std::collections::BTreeSet<NodeId> =
+		ro_actual.nodes().unordered_iter().map(|(&id, _)| id).collect();
+	let expected_nodes: std::collections::BTreeSet<NodeId> =
+		ro_expected.nodes().unordered_iter().map(|(&id, _)| id).collect();
+	assert_eq!(actual_nodes, expected_nodes, "{}: node sets differ", context);
+
+	for node_id in expected_nodes {
+		let n_a = ro_actual.node(&node_id).unwrap().announcement_info.as_ref();
+		let n_e = ro_expected.node(&node_id).unwrap().announcement_info.as_ref();
+		match (n_a, n_e) {
+			(Some(a), Some(e)) => {
+				assert_eq!(a.features(), e.features(), "{}: node {} features", context, node_id);
+				let mut addrs_a = a.addresses().to_vec();
+				let mut addrs_e = e.addresses().to_vec();
+				addrs_a.sort_by_key(|addr| addr.encode());
+				addrs_e.sort_by_key(|addr| addr.encode());
+				assert_eq!(addrs_a, addrs_e, "{}: node {} addresses", context, node_id);
+			}
+			(None, None) => {}
+			_ => panic!("{}: node {} announcement_info presence mismatch", context, node_id),
+		}
+	}
+}
+
+async fn seed_legacy_v1_pruning_state(
+	client: &tokio_postgres::Client,
+	cache_path: &str,
+	ref_ts: u64,
+	update_time: u64,
+	nonce: i64,
+	kept_scids: &[u64],
+	kept_nodes: &[(NodeId, Option<u32>)],
+) {
+	// Real 8-column pre-dual-endpoint rgs_pruning_meta table (no legacy_v2_drain_at column).
+	client
+		.batch_execute(
+			"
+			CREATE TABLE rgs_pruning_meta (
+				id integer PRIMARY KEY CHECK (id = 1),
+				state_version integer NOT NULL,
+				pruning_active boolean NOT NULL,
+				last_reference_timestamp bigint NOT NULL,
+				max_published_reference bigint NOT NULL,
+				last_publish_nonce bigint NOT NULL,
+				last_update_time bigint NOT NULL,
+				disabled_at bigint
+			);
+			CREATE TABLE rgs_pruned_channels (
+				short_channel_id bigint PRIMARY KEY,
+				last_entered_at bigint NOT NULL,
+				first_disabled_at bigint
+			);
+			CREATE TABLE rgs_pruned_nodes (
+				public_key varchar(66) PRIMARY KEY,
+				details_entered_at bigint
+			);
+			CREATE TABLE rgs_pruning_events (
+				id SERIAL PRIMARY KEY,
+				reference_timestamp bigint NOT NULL,
+				entered_channels integer NOT NULL,
+				evicted_channels integer NOT NULL,
+				entered_nodes integer NOT NULL,
+				evicted_nodes integer NOT NULL
+			);
+			",
+		)
+		.await
+		.unwrap();
+
+	client
+		.execute(
+			"INSERT INTO rgs_pruning_meta \
+			 (id, state_version, pruning_active, last_reference_timestamp, max_published_reference, last_publish_nonce, last_update_time, disabled_at) \
+			 VALUES (1, 1, true, $1, $1, $2, $3, NULL)",
+			&[&(ref_ts as i64), &nonce, &(update_time as i64)],
+		)
+		.await
+		.unwrap();
+	for &scid in kept_scids {
+		client
+			.execute(
+				"INSERT INTO rgs_pruned_channels (short_channel_id, last_entered_at, first_disabled_at) \
+				 VALUES ($1, $2, NULL)",
+				&[&(scid as i64), &(ref_ts as i64)],
+			)
+			.await
+			.unwrap();
+	}
+	for &(node_id, details_entered_at) in kept_nodes {
+		client
+			.execute(
+				"INSERT INTO rgs_pruned_nodes (public_key, details_entered_at) VALUES ($1, $2)",
+				&[
+					&node_id.as_slice().to_lower_hex_string(),
+					&details_entered_at.map(i64::from),
+				],
+			)
+			.await
+			.unwrap();
+	}
+
+	write_legacy_v1_stats_files(cache_path, ref_ts, update_time, nonce, kept_scids.len(), kept_nodes.len());
+}
+
+fn write_legacy_v1_stats_files(
+	cache_path: &str,
+	ref_ts: u64,
+	update_time: u64,
+	nonce: i64,
+	kept_channels: usize,
+	kept_nodes: usize,
+) {
+	let symlinks_dir = format!("{}/symlinks", cache_path);
+	fs::create_dir_all(&symlinks_dir).unwrap();
+	fs::write(format!("{}/update_time.txt", symlinks_dir), format!("{}", update_time)).unwrap();
+	// Exact 22-field legacy JSON (no dual_endpoints or legacy_v2_drain_at).
+	let legacy_json = format!(
+		"{{\n\
+  \"reference_timestamp\": {ref_ts},\n\
+  \"max_published_reference\": {ref_ts},\n\
+  \"update_time\": {update_time},\n\
+  \"publish_nonce\": {nonce},\n\
+  \"pruning_enabled\": true,\n\
+  \"drain_active\": false,\n\
+  \"candidate_channels\": 2,\n\
+  \"kept_channels\": {kept_channels},\n\
+  \"max_channels\": 1,\n\
+  \"candidate_nodes\": 4,\n\
+  \"kept_nodes\": {kept_nodes},\n\
+  \"max_nodes\": null,\n\
+  \"pinned_nodes_count\": 1,\n\
+  \"pinned_channels\": 1,\n\
+  \"entered_channels\": 0,\n\
+  \"evicted_channels\": 0,\n\
+  \"entered_nodes\": 0,\n\
+  \"evicted_nodes\": 0,\n\
+  \"entered_channels_7d\": 0,\n\
+  \"evicted_channels_7d\": 0,\n\
+  \"entered_nodes_7d\": 0,\n\
+  \"evicted_nodes_7d\": 0\n\
+}}\n"
+	);
+	fs::write(format!("{}/snapshot_stats.json", symlinks_dir), legacy_json).unwrap();
+}
+
 #[tokio::test]
-async fn test_pruning_toggle_off_drain_42_days_and_truncation() {
+async fn test_dual_mode_v2_matches_unpruned_branch_including_reminder_plus_pruned_reentry() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	// Pick a 5th-day midnight (20455 % 5 == 0) so the 3h scope triggers reminders!
+	let day5_midnight = 20_455u64 * SLOT_1D;
+	let r1 = day5_midnight - SLOT_3H;
+	let r2 = day5_midnight;
+	let reminder_age = config::CHANNEL_REMINDER_AGE.as_secs();
+	let old_ts = (r1 - reminder_age - 1_800) as u32;
+	let fresh_ts = (r1 - 600) as u32;
+	let scope_54h = 18 * SLOT_3H;
+	let scopes = [SLOT_3H, scope_54h, u64::MAX];
+
+	// 1501 (5M, fresh): kept in cycle 1, then closed before cycle 2 so 1502 re-enters.
+	seed_channel_with_updates(&network_graph, logger.clone(), 1501, 1, 2, 5_000_000, fresh_ts, fresh_ts, 10, 11).await;
+	// 1502 (3M, old_ts, dir0 enabled, dir1 disabled): evicted at r1, re-enters at r2 ->
+	// simultaneously requires_reminder == true AND pruned_reentered == true!
+	{
+		let (mut persister, receiver) = GossipPersister::new(logger.clone()).await;
+		let ann = generate_channel_announcement_between_nodes(1502, &test_secret_key(3), &test_secret_key(4));
+		let u0 = generate_update(1502, false, old_ts, 40, 1_000, 100_000_000, 20, 100);
+		let mut u1 = generate_update(1502, true, old_ts, 40, 1_000, 100_000_000, 21, 100);
+		u1.contents.channel_flags |= 2;
+		network_graph.update_channel_from_announcement_no_lookup(&ann).unwrap();
+		network_graph.update_channel_unsigned(&u0.contents).unwrap();
+		network_graph.update_channel_unsigned(&u1.contents).unwrap();
+		receiver.send(GossipMessage::ChannelAnnouncement(ann, 3_000_000, Some(old_ts))).await.unwrap();
+		receiver.send(GossipMessage::ChannelUpdate(u0, Some(old_ts))).await.unwrap();
+		receiver.send(GossipMessage::ChannelUpdate(u1, Some(old_ts))).await.unwrap();
+		drop(receiver);
+		persister.persist_gossip().await;
+		tokio::task::spawn_blocking(move || drop(persister)).await.unwrap();
+	}
+	// 1503 (4M, fresh): kept in both cycles, gets mutated fee update before r2.
+	seed_channel_with_updates(&network_graph, logger.clone(), 1503, 5, 6, 4_000_000, fresh_ts, fresh_ts, 30, 31).await;
+	// 1504 (1M, old_ts): stays evicted in both cycles, requires_reminder == true.
+	seed_channel_with_updates(&network_graph, logger.clone(), 1504, 7, 8, 1_000_000, old_ts, old_ts, 40, 41).await;
+
+	let feat3 = NodeFeatures::from_be_bytes(vec![0x33]);
+	let addr3 = SocketAddress::TcpIpV4 { addr: [192, 0, 2, 33], port: 9735 };
+	seed_node_announcement(&network_graph, logger.clone(), 3, old_ts, old_ts, feat3.clone(), vec![addr3.clone()]).await;
+	let feat5 = NodeFeatures::from_be_bytes(vec![0x55]);
+	let addr5 = SocketAddress::TcpIpV4 { addr: [192, 0, 2, 55], port: 9735 };
+	seed_node_announcement(&network_graph, logger.clone(), 5, fresh_ts, fresh_ts, feat5, vec![addr5]).await;
+
+	let cache_dual = format!("{}/dual", cache_sanitizer.cache_path());
+	let cache_branch_a = format!("{}/branch_a", cache_sanitizer.cache_path());
+	let dual_cfg = crate::pruning::PruningConfig {
+		max_channels: Some(2),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snap_dual = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), dual_cfg);
+
+	// Cycle 1 (r1): keeps {1501, 1503}; 1502 and 1504 are excluded from v2/pruned.
+	snap_dual
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_dual, Some(25), r1)
+		.await;
+	let client_pruned = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let rgs_pruned = RapidGossipSync::new(&client_pruned, logger.clone());
+	rgs_pruned
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_dual)).unwrap(), Some(r1))
+		.unwrap();
+	assert!(client_pruned.read_only().channel(1502).is_none());
+
+	// Baseline unpruned client synced at r1 before cycle 2 changes.
+	let client_dual_3h = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let client_branch_a_3h = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let client_dual_54h = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let client_branch_a_54h = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let full_at_r1 = fs::read(format!("{}/symlinks/v2/0.bin", cache_dual)).unwrap();
+	for g in [&client_dual_3h, &client_branch_a_3h, &client_dual_54h, &client_branch_a_54h] {
+		RapidGossipSync::new(g, logger.clone())
+			.update_network_graph_no_std(&full_at_r1, Some(r1))
+			.unwrap();
+	}
+
+	// Before r2: close 1501 (so 1502 re-enters pruned set with requires_reminder=true) and update 1503 + node 5.
+	network_graph.channel_failed_permanent(1501);
+	let t2 = (r1 + 600) as u32;
+	{
+		let (mut persister, receiver) = GossipPersister::new(logger.clone()).await;
+		let u1503 = generate_update(1503, false, t2, 40, 1_000, 100_000_000, 333, 100);
+		network_graph.update_channel_unsigned(&u1503.contents).unwrap();
+		receiver.send(GossipMessage::ChannelUpdate(u1503, Some(t2))).await.unwrap();
+		let na5 = make_node_announcement(
+			5,
+			t2,
+			NodeFeatures::from_be_bytes(vec![0x56]),
+			vec![SocketAddress::TcpIpV4 { addr: [192, 0, 2, 56], port: 9735 }],
+		);
+		network_graph.update_node_from_unsigned_announcement(&na5.contents).unwrap();
+		receiver.send(GossipMessage::NodeAnnouncement(na5, Some(t2))).await.unwrap();
+		drop(receiver);
+		persister.persist_gossip().await;
+		tokio::task::spawn_blocking(move || drop(persister)).await.unwrap();
+	}
+
+	// Run Dual Mode at r2.
+	let rep_dual = snap_dual
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_dual, Some(25), r2)
+		.await;
+	assert!(rep_dual.db_matches_published);
+	assert!(!rep_dual.force_restamp_all);
+
+	// Confirm 1502 truly had pruned_reentered == true by decoding v2/pruned/{r1}.bin.
+	let pruned_delta_3h = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_dual, r1)).unwrap();
+	rgs_pruned.update_network_graph_no_std(&pruned_delta_3h, Some(r2)).unwrap();
+	let ro_pruned = client_pruned.read_only();
+	let ch1502_pruned = ro_pruned
+		.channel(1502)
+		.expect("1502 must re-enter v2/pruned delta");
+	assert!(ch1502_pruned.one_to_two.as_ref().unwrap().enabled);
+	assert!(!ch1502_pruned.two_to_one.as_ref().unwrap().enabled);
+
+	// Drop pruning tables and run the unpruned branch on the exact same DB + NetworkGraph at r2.
+	let client = crate::connect_to_db().await;
+	client
+		.batch_execute("DROP TABLE rgs_pruning_meta, rgs_pruned_channels, rgs_pruned_nodes, rgs_pruning_events;")
+		.await
+		.unwrap();
+	let snap_unpruned = Snapshotter::new(network_graph.clone(), logger.clone());
+	let rep_a = snap_unpruned
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_branch_a, Some(25), r2)
+		.await;
+	assert!(!rep_a.stats.dual_endpoints);
+
+	// Compare both wire header/counts and decoded /v2 across every scope: full (0.bin), 3h, and 54h!
+	let dual_full_bytes = fs::read(format!("{}/symlinks/v2/0.bin", cache_dual)).unwrap();
+	let unpruned_full_bytes = fs::read(format!("{}/symlinks/v2/0.bin", cache_branch_a)).unwrap();
+	let dual_full_wire = v2_wire_summary(&dual_full_bytes);
+	let unpruned_full_wire = v2_wire_summary(&unpruned_full_bytes);
+	assert_eq!(dual_full_wire, unpruned_full_wire, "full scope (T=0) wire summary mismatch");
+
+	let full_dual = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let full_a = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&full_dual, logger.clone())
+		.update_network_graph_no_std(&dual_full_bytes, Some(r2))
+		.unwrap();
+	RapidGossipSync::new(&full_a, logger.clone())
+		.update_network_graph_no_std(&unpruned_full_bytes, Some(r2))
+		.unwrap();
+	assert_network_graphs_equivalent(&full_dual, &full_a, "full scope (T=0)");
+
+	// 3h delta: if forced_reentry leaked onto 1502 in /v2/, announcement_count would be 1 instead of 0
+	// and header_timestamp would jump to r2 instead of matching the unpruned branch's t2 slot.
+	let dual_3h_bytes = fs::read(format!("{}/symlinks/v2/{}.bin", cache_dual, r1)).unwrap();
+	let unpruned_3h_bytes = fs::read(format!("{}/symlinks/v2/{}.bin", cache_branch_a, r1)).unwrap();
+	let dual_3h_wire = v2_wire_summary(&dual_3h_bytes);
+	let unpruned_3h_wire = v2_wire_summary(&unpruned_3h_bytes);
+	assert_eq!(dual_3h_wire.announcement_count, 0, "3h unpruned /v2 delta must not leak forced re-entry");
+	assert_eq!(dual_3h_wire, unpruned_3h_wire, "3h delta wire summary mismatch");
+
+	RapidGossipSync::new(&client_dual_3h, logger.clone())
+		.update_network_graph_no_std(&dual_3h_bytes, Some(r2))
+		.unwrap();
+	RapidGossipSync::new(&client_branch_a_3h, logger.clone())
+		.update_network_graph_no_std(&unpruned_3h_bytes, Some(r2))
+		.unwrap();
+	assert_network_graphs_equivalent(&client_dual_3h, &client_branch_a_3h, "3h delta (reminder + pruned_reentered)");
+
+	let prev_54h = r2 - scope_54h;
+	let dual_54h_bytes = fs::read(format!("{}/symlinks/v2/{}.bin", cache_dual, prev_54h)).unwrap();
+	let unpruned_54h_bytes = fs::read(format!("{}/symlinks/v2/{}.bin", cache_branch_a, prev_54h)).unwrap();
+	assert_eq!(
+		v2_wire_summary(&dual_54h_bytes),
+		v2_wire_summary(&unpruned_54h_bytes),
+		"54h delta wire summary mismatch"
+	);
+	RapidGossipSync::new(&client_dual_54h, logger.clone())
+		.update_network_graph_no_std(&dual_54h_bytes, Some(r2))
+		.unwrap();
+	RapidGossipSync::new(&client_branch_a_54h, logger.clone())
+		.update_network_graph_no_std(&unpruned_54h_bytes, Some(r2))
+		.unwrap();
+	assert_network_graphs_equivalent(&client_dual_54h, &client_branch_a_54h, "54h delta");
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_stream_switch_between_v2_and_v2_pruned() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r1 = TEST_BASE_TS;
+	let r2 = r1 + SLOT_3H;
+	let t_seed = (r1 - 600) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1601, 1, 2, 1_000_000, t_seed, t_seed, 10, 11).await;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1602, 3, 4, 3_000_000, t_seed, t_seed, 20, 21).await;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1603, 5, 6, 2_000_000, t_seed, t_seed, 30, 31).await;
+
+	let mut config = crate::pruning::PruningConfig {
+		max_channels: Some(1),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	// Pin node 1 so lower-capacity 1601 wins over 1602 and 1603 on /v2/pruned.
+	config.pinned_nodes.insert(test_node_id(1));
+	let snapshotter = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), config);
+	let cache_path = cache_sanitizer.cache_path();
+	let scopes = [SLOT_3H, 2 * SLOT_3H, u64::MAX];
+
+	snapshotter
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1)
+		.await;
+	snapshotter
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r2)
+		.await;
+
+	// 1. Pruned -> Full WITHOUT graph reset to 0: omits evicted channels 1602 and 1603!
+	let no_reset_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let no_reset_rgs = RapidGossipSync::new(&no_reset_graph, logger.clone());
+	no_reset_rgs
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap(), Some(r1))
+		.unwrap();
+	assert_eq!(no_reset_graph.read_only().channels().len(), 1);
+	assert!(no_reset_graph.read_only().channel(1601).is_some());
+	no_reset_rgs
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r1)).unwrap(), Some(r2))
+		.unwrap();
+	assert!(no_reset_graph.read_only().channel(1602).is_none());
+	assert!(no_reset_graph.read_only().channel(1603).is_none());
+
+	// 2. Pruned -> Full WITH graph reset to 0: recovers all 3 channels.
+	let reset_to_full = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&reset_to_full, logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap(), Some(r2))
+		.unwrap();
+	{
+		let ro = reset_to_full.read_only();
+		assert_eq!(ro.channels().len(), 3);
+		assert!(ro.channel(1601).is_some());
+		assert!(ro.channel(1602).is_some());
+		assert!(ro.channel(1603).is_some());
+	}
+
+	// 3. Full -> Pruned WITH graph reset to 0: fits within max_channels=1 and retains pinned 1601.
+	let reset_to_pruned = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&reset_to_pruned, logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap(), Some(r2))
+		.unwrap();
+	{
+		let ro = reset_to_pruned.read_only();
+		assert_eq!(ro.channels().len(), 1);
+		assert!(ro.channel(1601).is_some());
+		assert!(ro.channel(1602).is_none());
+	}
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_legacy_v1_upgrade_drain_42_days_pruning_off() {
 	let schema_sanitizer = SchemaSanitizer::new();
 	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
 	let logger = Arc::new(TestLogger::new());
 	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
 
 	let d0 = TEST_BASE_TS;
+	let d1 = d0 + SLOT_1D;
+	let d_off = d0 + 2 * SLOT_1D;
 	let t_seed = (d0 - 600) as u32;
-	// Seed 1002 and node 3 with DB seen = d0 - 10d (< T_scope = d0 - 8d on drain day 22)
-	// while keeping update_ts fresh at t_seed so LDK does not expire 1002 before day 10 keepalives.
 	let t_old_seen = (d0 - 10 * SLOT_1D) as u32;
 	seed_channel_with_updates(&network_graph, logger.clone(), 1001, 1, 2, 3_000_000, t_seed, t_seed, 10, 11).await;
 	seed_channel_with_updates(&network_graph, logger.clone(), 1002, 3, 4, 1_000_000, t_seed, t_old_seen, 20, 21).await;
@@ -2347,61 +2937,100 @@ async fn test_pruning_toggle_off_drain_42_days_and_truncation() {
 
 	let cache_path = cache_sanitizer.cache_path();
 	let scopes = [SLOT_1D, 2 * SLOT_1D, 4 * SLOT_1D, 8 * SLOT_1D, 16 * SLOT_1D, 32 * SLOT_1D, u64::MAX];
+	let client = crate::connect_to_db().await;
 
-	let mut on_config = crate::pruning::PruningConfig {
-		max_channels: Some(1),
-		..crate::pruning::PruningConfig::unbounded()
-	};
-	on_config.pinned_nodes.insert(test_node_id(1));
-	let snap_on = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), on_config);
-	let rep_d0 = snap_on
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d0)
-		.await;
-	assert!(rep_d0.force_restamp_all);
-	assert!(rep_d0.stats.pruning_enabled);
-	assert!(!rep_d0.stats.drain_active);
-	assert_eq!(rep_d0.stats.pinned_channels, 1);
+	// Seed real 8-column v1 pruning state + 22-field snapshot_stats.json at d1 where 1002 was excluded.
+	seed_legacy_v1_pruning_state(
+		&client,
+		&cache_path,
+		d1,
+		d1,
+		123_456,
+		&[1001],
+		&[(test_node_id(1), None), (test_node_id(2), None)],
+	)
+	.await;
 
-	let d1 = d0 + SLOT_1D;
-	let rep_d1 = snap_on
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d1)
-		.await;
-	assert!(!rep_d1.force_restamp_all);
-
+	// Legacy clients synced at d1 under v1 have only 1001 (missing 1002 and node 3).
 	let client_immediate = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs_immediate = RapidGossipSync::new(&client_immediate, logger.clone());
 	let client_day22 = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs_day22 = RapidGossipSync::new(&client_day22, logger.clone());
-	let full_d1 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
-	rgs_immediate.update_network_graph_no_std(&full_d1, Some(d1)).unwrap();
-	rgs_day22.update_network_graph_no_std(&full_d1, Some(d1)).unwrap();
-	assert!(client_immediate.read_only().channel(1002).is_none());
+	{
+		let ann1 = generate_channel_announcement_between_nodes(1001, &test_secret_key(1), &test_secret_key(2));
+		let u0 = generate_update(1001, false, t_seed, 40, 1_000, 100_000_000, 10, 100);
+		let u1 = generate_update(1001, true, t_seed, 40, 1_000, 100_000_000, 11, 200);
+		for g in [&client_immediate, &client_day22] {
+			g.update_channel_from_announcement_no_lookup(&ann1).unwrap();
+			g.update_channel_unsigned(&u0.contents).unwrap();
+			g.update_channel_unsigned(&u1.contents).unwrap();
+		}
+	}
 
 	let mut off_config = crate::pruning::PruningConfig::unbounded();
 	off_config.pinned_nodes.insert(test_node_id(1));
 	let snap_off = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), off_config);
-	let d_off = d0 + 2 * SLOT_1D;
+
+	// Upgrade cycle (d_off) with pruning OFF: zero SQL error, legacy-drain-only mode, no v2/pruned/.
 	let rep_off0 = snap_off
 		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_off)
 		.await;
-	assert!(rep_off0.db_matches_published);
-	assert!(!rep_off0.force_restamp_all);
+	assert!(!rep_off0.db_matches_published);
+	assert!(rep_off0.force_restamp_all);
 	assert!(!rep_off0.stats.pruning_enabled);
 	assert!(rep_off0.stats.drain_active);
-	assert_eq!(rep_off0.stats.pinned_nodes_count, 1);
+	assert!(!rep_off0.stats.dual_endpoints);
+	assert_eq!(rep_off0.stats.legacy_v2_drain_at, Some(d_off as i64));
+	assert_eq!(rep_off0.stats.candidate_channels, 2);
+	assert_eq!(rep_off0.stats.kept_channels, 2);
+	assert_eq!(rep_off0.stats.candidate_nodes, 4);
+	assert_eq!(rep_off0.stats.kept_nodes, 4);
 	assert_eq!(rep_off0.stats.pinned_channels, 1);
+	assert_eq!(rep_off0.stats.entered_channels, 0);
+	assert_eq!(rep_off0.stats.entered_channels_7d, 0);
+	assert!(!std::path::Path::new(&format!("{}/symlinks/v2/pruned", cache_path)).exists());
 
+	let meta0 = crate::pruning_store::read_pruning_meta(&client).await.unwrap();
+	assert_eq!(meta0.state_version, crate::pruning_store::PRUNING_STATE_VERSION);
+	assert!(!meta0.pruning_active);
+	assert_eq!(meta0.legacy_v2_drain_at, Some(d_off as i64));
+	for table in ["rgs_pruned_channels", "rgs_pruned_nodes", "rgs_pruning_events"] {
+		let count: i64 = client
+			.query_one(&format!("SELECT COUNT(*) FROM {}", table), &[])
+			.await
+			.unwrap()
+			.get(0);
+		assert_eq!(count, 0, "{} must be empty in legacy-drain-only mode", table);
+	}
+
+	// Legacy /v2 client synced at d1 receives 1002 + node 3 in full on the first upgrade cycle.
 	let delta_d2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, d1)).unwrap();
 	rgs_immediate.update_network_graph_no_std(&delta_d2, Some(d_off)).unwrap();
 	let ro_imm = client_immediate.read_only();
-	let ch1002_imm = ro_imm.channel(1002).expect("first OFF cycle must announce previously pruned 1002");
+	let ch1002_imm = ro_imm.channel(1002).expect("legacy upgrade must announce previously pruned 1002");
 	assert_eq!(ch1002_imm.one_to_two.as_ref().unwrap().fees.base_msat, 20);
 	assert_eq!(ch1002_imm.two_to_one.as_ref().unwrap().fees.base_msat, 21);
+	let n3_imm = ro_imm.node(&test_node_id(3)).unwrap().announcement_info.as_ref().unwrap();
+	assert_eq!(n3_imm.features(), &feat3);
+	assert_eq!(n3_imm.addresses(), &[addr3.clone()]);
 
-	let client = crate::connect_to_db().await;
+	// T=0 full snapshot is not spuriously marked forced_reentry: header timestamp reflects
+	// the latest seen DB row (<= t_seed < d_off) rather than jumping to d_off.
+	let full_v2_bytes = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	assert!(
+		wire_header_timestamp(&full_v2_bytes) < d_off as u32,
+		"T=0 full snapshot must not be marked forced_reentry (header ts {} >= d_off {})",
+		wire_header_timestamp(&full_v2_bytes),
+		d_off
+	);
+	let fresh_t0_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let fresh_t0_rgs = RapidGossipSync::new(&fresh_t0_graph, logger.clone());
+	fresh_t0_rgs
+		.update_network_graph_no_std(&full_v2_bytes, Some(d_off))
+		.unwrap();
+	assert_eq!(fresh_t0_graph.read_only().channels().len(), 2);
 
-	// Step daily through days 1..=42 after toggle-off, refreshing identical-fee keepalives every 10 days
-	// so LDK's 14-day stale-channel removal does not drop live channels.
+	// Step daily through days 1..=42: Cycle 2 does not reset drain; fresh /v2 clients get incremental deltas.
 	for day in 1..=42u64 {
 		let cur = d_off + day * SLOT_1D;
 		if day % 10 == 0 {
@@ -2415,8 +3044,21 @@ async fn test_pruning_toggle_off_drain_42_days_and_truncation() {
 		assert!(rep.db_matches_published, "mismatch on drain day {}", day);
 		assert!(!rep.force_restamp_all, "unexpected restamp on drain day {}", day);
 		assert!(!rep.stats.pruning_enabled);
+		assert!(!rep.stats.dual_endpoints);
 		assert!(rep.stats.drain_active, "must remain draining on day {}", day);
+		assert_eq!(rep.stats.legacy_v2_drain_at, Some(d_off as i64), "drain anchor must not reset on day {}", day);
 
+		if day == 2 {
+			// T_scope = d_off + 1d > legacy_v2_drain_at (d_off): fresh /v2 client gets 0 forced announcements.
+			logger.assert_log_contains(
+				"rapid_gossip_sync_server::snapshot",
+				&format!(
+					"Persisting {}-second snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (0 messages, 0 announcements, 0 updates (0 full, 0 incremental))",
+					SLOT_1D, cur, SLOT_1D, d_off + SLOT_1D
+				),
+				1,
+			);
+		}
 		if day == 22 {
 			// d1 is 23 days old -> maps to 32-day coarsened bucket; 1002 must still arrive in full.
 			let symlink_path = format!("{}/symlinks/v2/{}.bin", cache_path, d1);
@@ -2434,7 +3076,7 @@ async fn test_pruning_toggle_off_drain_42_days_and_truncation() {
 		}
 	}
 
-	// Day 43 (> 42-day drain_horizon): drain completes and truncates pruning state atomically.
+	// Day 43 (> 42-day drain_horizon): drain completes and clears pruning state cleanly.
 	let d_complete = d_off + 43 * SLOT_1D;
 	let rep_done = snap_off
 		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_complete)
@@ -2443,7 +3085,224 @@ async fn test_pruning_toggle_off_drain_42_days_and_truncation() {
 	assert!(!rep_done.force_restamp_all);
 	assert!(!rep_done.stats.pruning_enabled);
 	assert!(!rep_done.stats.drain_active);
+	assert!(!rep_done.stats.dual_endpoints);
+	assert_eq!(rep_done.stats.legacy_v2_drain_at, None);
+	assert!(crate::pruning_store::read_pruning_meta(&client).await.is_none());
 
+	// Day 44: unpruned branch; even a backward clock step afterward must NOT re-arm legacy drain.
+	let rep_unpruned = snap_off
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_complete + SLOT_1D)
+		.await;
+	assert!(!rep_unpruned.stats.drain_active);
+	assert_eq!(rep_unpruned.stats.legacy_v2_drain_at, None);
+
+	let rep_back = snap_off
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_complete - 2 * SLOT_1D)
+		.await;
+	assert!(!rep_back.stats.drain_active);
+	assert_eq!(rep_back.stats.legacy_v2_drain_at, None);
+	assert!(crate::pruning_store::read_pruning_meta(&client).await.is_none());
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_legacy_v1_upgrade_drain_42_days_pruning_on_and_forward_jump() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let d0 = TEST_BASE_TS;
+	let d1 = d0 + SLOT_1D;
+	let d_upg = d0 + 2 * SLOT_1D;
+	let t_seed = (d0 - 600) as u32;
+	let t_old_seen = (d0 - 10 * SLOT_1D) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1701, 1, 2, 3_000_000, t_seed, t_seed, 10, 11).await;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1702, 3, 4, 1_000_000, t_seed, t_old_seen, 20, 21).await;
+	let feat3 = NodeFeatures::from_be_bytes(vec![0x73]);
+	let addr3 = SocketAddress::TcpIpV4 { addr: [192, 0, 2, 73], port: 9735 };
+	seed_node_announcement(&network_graph, logger.clone(), 3, t_seed, t_old_seen, feat3.clone(), vec![addr3.clone()]).await;
+
+	let cache_path = cache_sanitizer.cache_path();
+	let scopes = [SLOT_1D, 2 * SLOT_1D, 4 * SLOT_1D, 8 * SLOT_1D, 16 * SLOT_1D, 32 * SLOT_1D, u64::MAX];
+	let client = crate::connect_to_db().await;
+
+	seed_legacy_v1_pruning_state(
+		&client,
+		&cache_path,
+		d1,
+		d1,
+		654_321,
+		&[1701],
+		&[(test_node_id(1), None), (test_node_id(2), None)],
+	)
+	.await;
+
+	let mut on_config = crate::pruning::PruningConfig {
+		max_channels: Some(1),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	on_config.pinned_nodes.insert(test_node_id(1));
+	let snap_on = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), on_config);
+
+	// Upgrade cycle with pruning ON: dual mode active AND legacy /v2 drain active.
+	let rep_upg = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_upg)
+		.await;
+	assert!(rep_upg.stats.pruning_enabled);
+	assert!(rep_upg.stats.dual_endpoints);
+	assert!(rep_upg.stats.drain_active);
+	assert_eq!(rep_upg.stats.legacy_v2_drain_at, Some(d_upg as i64));
+
+	// Legacy /v2 client receives 1702; /v2/pruned/0.bin stays bounded to 1701 only.
+	let legacy_v2_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&legacy_v2_client, logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, d1)).unwrap(), Some(d_upg))
+		.unwrap();
+	assert!(legacy_v2_client.read_only().channel(1702).is_some());
+
+	let pruned_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&pruned_client, logger.clone())
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap(), Some(d_upg))
+		.unwrap();
+	assert_eq!(pruned_client.read_only().channels().len(), 1);
+	assert!(pruned_client.read_only().channel(1701).is_some());
+	assert!(pruned_client.read_only().channel(1702).is_none());
+
+	// Step daily through days 1..=42: Cycle 2 does not reset drain, fresh /v2 client gets incremental delta.
+	for day in 1..=42u64 {
+		let cur = d_upg + day * SLOT_1D;
+		if day % 10 == 0 {
+			let keepalive_ts = (cur - 600) as u32;
+			refresh_channel_keepalive(&network_graph, logger.clone(), 1701, keepalive_ts, 10, 11).await;
+			refresh_channel_keepalive(&network_graph, logger.clone(), 1702, keepalive_ts, 20, 21).await;
+		}
+		let rep = snap_on
+			.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), cur)
+			.await;
+		assert!(rep.db_matches_published, "mismatch on day {}", day);
+		assert!(!rep.force_restamp_all, "unexpected restamp on day {}", day);
+		assert!(rep.stats.dual_endpoints);
+		assert!(rep.stats.drain_active);
+		assert_eq!(rep.stats.legacy_v2_drain_at, Some(d_upg as i64));
+
+		if day == 2 {
+			logger.assert_log_contains(
+				"rapid_gossip_sync_server::snapshot",
+				&format!(
+					"Persisting {}-second snapshot: snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip (0 messages, 0 announcements, 0 updates (0 full, 0 incremental))",
+					SLOT_1D, cur, SLOT_1D, d_upg + SLOT_1D
+				),
+				1,
+			);
+		}
+	}
+
+	// Day 43: legacy drain expires cleanly while dual mode stays active.
+	let d43 = d_upg + 43 * SLOT_1D;
+	let rep_d43 = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d43)
+		.await;
+	assert!(rep_d43.stats.pruning_enabled);
+	assert!(rep_d43.stats.dual_endpoints);
+	assert!(!rep_d43.stats.drain_active);
+	assert_eq!(rep_d43.stats.legacy_v2_drain_at, None);
+	assert_eq!(
+		crate::pruning_store::read_pruning_meta(&client).await.unwrap().legacy_v2_drain_at,
+		None
+	);
+
+	// A later backward_step after expiry must NOT re-arm legacy_v2_drain_at.
+	let rep_back_after_expiry = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d43 - 2 * SLOT_1D)
+		.await;
+	assert!(rep_back_after_expiry.backward_step);
+	assert!(!rep_back_after_expiry.stats.drain_active);
+	assert_eq!(rep_back_after_expiry.stats.legacy_v2_drain_at, None);
+
+	// Separately verify 1-cycle +50d forward jump + back-step while legacy drain IS active retains it.
+	client
+		.execute(
+			"UPDATE rgs_pruning_meta SET legacy_v2_drain_at = $1, last_reference_timestamp = $1, max_published_reference = $1 WHERE id = 1",
+			&[&(d43 as i64)],
+		)
+		.await
+		.unwrap();
+	let d_jump = d43 + 50 * SLOT_1D;
+	let rep_jump = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_jump)
+		.await;
+	assert!(rep_jump.forward_gap);
+	assert!(rep_jump.stats.drain_active);
+	assert_eq!(rep_jump.stats.legacy_v2_drain_at, Some(d43 as i64));
+
+	let rep_back_after_jump = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d43 + SLOT_1D)
+		.await;
+	assert!(rep_back_after_jump.backward_step);
+	assert!(rep_back_after_jump.stats.drain_active);
+	assert_eq!(rep_back_after_jump.stats.legacy_v2_drain_at, Some(d_jump as i64));
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_pure_dual_on_off_on_retires_pruned_immediately_and_reenters_on_reenable() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r0 = TEST_BASE_TS;
+	let t0 = (r0 - 600) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1801, 1, 2, 3_000_000, t0, t0, 10, 11).await;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1802, 3, 4, 1_000_000, t0, t0, 20, 21).await;
+
+	let cache_path = cache_sanitizer.cache_path();
+	let scopes = [SLOT_3H, 2 * SLOT_3H, 4 * SLOT_3H, 8 * SLOT_3H, u64::MAX];
+	let client = crate::connect_to_db().await;
+
+	let on_cfg_1 = crate::pruning::PruningConfig {
+		max_channels: Some(1),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snap_on_1 = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), on_cfg_1);
+	let rep_r0 = snap_on_1
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(20), r0)
+		.await;
+	assert!(rep_r0.stats.dual_endpoints);
+	assert_eq!(rep_r0.stats.legacy_v2_drain_at, None);
+
+	let r1 = r0 + SLOT_3H;
+	let rep_r1 = snap_on_1
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(20), r1)
+		.await;
+	assert!(!rep_r1.force_restamp_all);
+
+	// Client on /v2/pruned syncs at r1 (sees only 1801, misses 1802).
+	let pruned_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	let rgs_pruned = RapidGossipSync::new(&pruned_client, logger.clone());
+	rgs_pruned
+		.update_network_graph_no_std(&fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap(), Some(r1))
+		.unwrap();
+	assert!(pruned_client.read_only().channel(1801).is_some());
+	assert!(pruned_client.read_only().channel(1802).is_none());
+
+	// Toggle OFF after a forward_gap (+2 slots): must retire /v2/pruned and clear DB immediately.
+	let r_off = r1 + 2 * SLOT_3H;
+	let snap_off = Snapshotter::new(network_graph.clone(), logger.clone());
+	let rep_off = snap_off
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(20), r_off)
+		.await;
+	assert!(rep_off.forward_gap);
+	assert!(!rep_off.stats.pruning_enabled);
+	assert!(!rep_off.stats.drain_active);
+	assert!(!rep_off.stats.dual_endpoints);
+	assert_eq!(rep_off.stats.legacy_v2_drain_at, None);
+	assert_eq!(rep_off.stats.max_published_reference, r_off as i64);
+	assert!(!std::path::Path::new(&format!("{}/symlinks/v2/pruned", cache_path)).exists());
+	assert!(!std::path::Path::new(&format!("{}/snapshots/v2/pruned", cache_path)).exists());
 	assert!(crate::pruning_store::read_pruning_meta(&client).await.is_none());
 	for table in ["rgs_pruned_channels", "rgs_pruned_nodes", "rgs_pruning_events"] {
 		let count: i64 = client
@@ -2451,23 +3310,40 @@ async fn test_pruning_toggle_off_drain_42_days_and_truncation() {
 			.await
 			.unwrap()
 			.get(0);
-		assert_eq!(count, 0, "{} must be truncated on drain completion", table);
+		assert_eq!(count, 0, "{} must be truncated on pure dual toggle-off", table);
 	}
 
-	// Day 44: returns cleanly to the unpruned branch.
-	let rep_unpruned = snap_off
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d_complete + SLOT_1D)
+	// Re-enable pruning with max_channels=2 (1802 now selected) -> bootstraps with 0 churn
+	// and delivers 1802 in full to clients that stayed on /v2/pruned/.
+	let r_re_on = r_off + SLOT_3H;
+	let on_cfg_2 = crate::pruning::PruningConfig {
+		max_channels: Some(2),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snap_on_2 = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), on_cfg_2);
+	let rep_on = snap_on_2
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(20), r_re_on)
 		.await;
-	assert!(!rep_unpruned.force_restamp_all);
-	assert!(!rep_unpruned.stats.pruning_enabled);
-	assert!(!rep_unpruned.stats.drain_active);
-	assert!(crate::pruning_store::read_pruning_meta(&client).await.is_none());
+	assert!(rep_on.stats.pruning_enabled);
+	assert!(rep_on.stats.dual_endpoints);
+	assert!(!rep_on.stats.drain_active);
+	assert_eq!(rep_on.stats.entered_channels, 0);
+	assert_eq!(rep_on.stats.entered_channels_7d, 0);
+
+	let delta_pruned = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r1)).unwrap();
+	rgs_pruned.update_network_graph_no_std(&delta_pruned, Some(r_re_on)).unwrap();
+	let ro_pruned = pruned_client.read_only();
+	let ch1802 = ro_pruned
+		.channel(1802)
+		.expect("re-enabled /v2/pruned must deliver full re-entry for 1802");
+	assert_eq!(ch1802.one_to_two.as_ref().unwrap().fees.base_msat, 20);
+	assert_eq!(ch1802.two_to_one.as_ref().unwrap().fees.base_msat, 21);
 
 	clean_test_db().await;
 }
 
 #[tokio::test]
-async fn test_pruning_on_off_on_off_resets_disabled_at_and_tracks_returning_channel() {
+async fn test_pruned_endpoint_tracks_stale_and_returning_channel() {
 	let schema_sanitizer = SchemaSanitizer::new();
 	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
 	let logger = Arc::new(TestLogger::new());
@@ -2493,52 +3369,41 @@ async fn test_pruning_on_off_on_off_resets_disabled_at_and_tracks_returning_chan
 	.await;
 
 	let cache_path = cache_sanitizer.cache_path();
-	let scopes = [SLOT_1D, 2 * SLOT_1D, 4 * SLOT_1D, 8 * SLOT_1D, 16 * SLOT_1D, 32 * SLOT_1D, u64::MAX];
-
+	let scopes = [SLOT_1D, 2 * SLOT_1D, 4 * SLOT_1D, 8 * SLOT_1D, u64::MAX];
 	let on_config = crate::pruning::PruningConfig {
-		max_channels: Some(1),
+		max_channels: Some(2),
 		..crate::pruning::PruningConfig::unbounded()
 	};
 	let snap_on = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), on_config);
-	let snap_off = Snapshotter::new(network_graph.clone(), logger.clone());
-	let client = crate::connect_to_db().await;
 
 	snap_on
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d0)
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(20), d0)
 		.await;
-
 	let d1 = d0 + SLOT_1D;
-	let rep_d1 = snap_off
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d1)
+	snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(20), d1)
 		.await;
-	assert!(!rep_d1.force_restamp_all);
-	assert!(rep_d1.stats.drain_active);
-	assert_eq!(rep_d1.stats.kept_channels, 2);
-	assert_eq!(
-		crate::pruning_store::read_pruning_meta(&client).await.unwrap().disabled_at,
-		Some(d1 as i64)
-	);
 
-	// 1102 crosses LDK's 14-day stale limit on Day 2 and drops out during drain.
+	// 1102 crosses LDK's 14-day stale limit on Day 2 and drops out.
 	let d2 = d0 + 2 * SLOT_1D;
-	let rep_d2 = snap_off
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d2)
+	let rep_d2 = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(20), d2)
 		.await;
 	assert!(!rep_d2.force_restamp_all);
 	assert_eq!(rep_d2.stats.kept_channels, 1);
+
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_d2 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
+	let full_d2 = fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache_path)).unwrap();
 	rgs.update_network_graph_no_std(&full_d2, Some(d2)).unwrap();
 	assert!(client_graph.read_only().channel(1102).is_none());
 
 	let d3 = d0 + 3 * SLOT_1D;
-	let rep_d3 = snap_off
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d3)
+	snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(20), d3)
 		.await;
-	assert!(!rep_d3.force_restamp_all);
 
-	// 1102 returns with announcement seen still predating d2 so only drain re-entry emits it.
+	// 1102 returns on Day 4 with announcement seen still predating d2: v2/pruned re-announces it.
 	let d4 = d0 + 4 * SLOT_1D;
 	let t4 = (d4 - 600) as u32;
 	{
@@ -2557,73 +3422,26 @@ async fn test_pruning_on_off_on_off_resets_disabled_at_and_tracks_returning_chan
 		persister.persist_gossip().await;
 		tokio::task::spawn_blocking(move || drop(persister)).await.unwrap();
 	}
-	let rep_d4 = snap_off
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d4)
+	let rep_d4 = snap_on
+		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(20), d4)
 		.await;
 	assert!(!rep_d4.force_restamp_all);
-	assert!(rep_d4.stats.drain_active);
 	assert_eq!(rep_d4.stats.kept_channels, 2);
 
-	let delta_d4 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, d2)).unwrap();
-	rgs.update_network_graph_no_std(&delta_d4, Some(d4)).unwrap();
+	let delta_pruned = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, d2)).unwrap();
+	rgs.update_network_graph_no_std(&delta_pruned, Some(d4)).unwrap();
 	let ro_d4 = client_graph.read_only();
-	let ch1102 = ro_d4.channel(1102).expect("returning channel 1102 must be re-announced during drain");
+	let ch1102 = ro_d4
+		.channel(1102)
+		.expect("returning channel 1102 must be re-announced on v2/pruned");
 	assert_eq!(ch1102.one_to_two.as_ref().unwrap().fees.base_msat, 20);
 	assert_eq!(ch1102.two_to_one.as_ref().unwrap().fees.base_msat, 21);
-
-	let d5 = d0 + 5 * SLOT_1D;
-	let rep_d5 = snap_on
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d5)
-		.await;
-	assert!(!rep_d5.force_restamp_all);
-	assert!(rep_d5.stats.pruning_enabled);
-	assert!(!rep_d5.stats.drain_active);
-	assert_eq!(crate::pruning_store::read_pruning_meta(&client).await.unwrap().disabled_at, None);
-
-	for day in 6..=39u64 {
-		let cur = d0 + day * SLOT_1D;
-		if day % 10 == 0 {
-			let keepalive_ts = (cur - 600) as u32;
-			refresh_channel_keepalive(&network_graph, logger.clone(), 1101, keepalive_ts, 10, 11).await;
-			refresh_channel_keepalive(&network_graph, logger.clone(), 1102, keepalive_ts, 20, 21).await;
-		}
-		let rep = snap_on
-			.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), cur)
-			.await;
-		assert!(!rep.force_restamp_all, "unexpected restamp on ON day {}", day);
-	}
-
-	// Second OFF starts a fresh 42-day drain from d40 instead of expiring at d1 + 43d.
-	let d40 = d0 + 40 * SLOT_1D;
-	let rep_d40 = snap_off
-		.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), d40)
-		.await;
-	assert!(!rep_d40.force_restamp_all);
-	assert!(rep_d40.stats.drain_active);
-	assert_eq!(
-		crate::pruning_store::read_pruning_meta(&client).await.unwrap().disabled_at,
-		Some(d40 as i64)
-	);
-
-	// Step past d1 + 43d (Days 41..=45): must stay draining because disabled_at was reset to d40.
-	for day in 41..=45u64 {
-		let cur = d0 + day * SLOT_1D;
-		let rep = snap_off
-			.generate_snapshots_at(SLOT_1D, SLOT_1D, &scopes, &cache_path, Some(60), cur)
-			.await;
-		assert!(!rep.force_restamp_all);
-		assert!(rep.stats.drain_active, "second OFF must stay draining on day {}", day);
-		assert_eq!(
-			crate::pruning_store::read_pruning_meta(&client).await.unwrap().disabled_at,
-			Some(d40 as i64)
-		);
-	}
 
 	clean_test_db().await;
 }
 
 #[tokio::test]
-async fn test_pruning_pitr_before_enable_while_off_starts_drain() {
+async fn test_legacy_v1_pitr_before_enable_while_off_starts_legacy_drain() {
 	let schema_sanitizer = SchemaSanitizer::new();
 	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
 	let logger = Arc::new(TestLogger::new());
@@ -2636,27 +3454,20 @@ async fn test_pruning_pitr_before_enable_while_off_starts_drain() {
 
 	let cache_path = cache_sanitizer.cache_path();
 	let scopes = [SLOT_3H, 2 * SLOT_3H, u64::MAX];
-	let on_config = crate::pruning::PruningConfig {
-		max_channels: Some(1),
-		..crate::pruning::PruningConfig::unbounded()
-	};
-	let snap_on = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), on_config);
-	snap_on
-		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1)
-		.await;
+
+	// Simulate PITR to before pruning existed while disk still holds a 22-field legacy v1 snapshot_stats.json.
+	write_legacy_v1_stats_files(&cache_path, r1, r1, 999_999, 1, 2);
 
 	let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-	let full_r1 = fs::read(format!("{}/symlinks/v2/0.bin", cache_path)).unwrap();
-	rgs.update_network_graph_no_std(&full_r1, Some(r1)).unwrap();
-	assert!(client_graph.read_only().channel(1202).is_none());
-
-	// Simulate PITR to before pruning existed while disk snapshot_stats.json still shows pruning_enabled=true.
-	let client = crate::connect_to_db().await;
-	client
-		.batch_execute("DROP TABLE rgs_pruning_meta, rgs_pruned_channels, rgs_pruned_nodes, rgs_pruning_events;")
-		.await
-		.unwrap();
+	{
+		let ann1 = generate_channel_announcement_between_nodes(1201, &test_secret_key(1), &test_secret_key(2));
+		let u0 = generate_update(1201, false, t1, 40, 1_000, 100_000_000, 10, 100);
+		let u1 = generate_update(1201, true, t1, 40, 1_000, 100_000_000, 11, 200);
+		client_graph.update_channel_from_announcement_no_lookup(&ann1).unwrap();
+		client_graph.update_channel_unsigned(&u0.contents).unwrap();
+		client_graph.update_channel_unsigned(&u1.contents).unwrap();
+	}
 
 	let r2 = r1 + SLOT_3H;
 	let snap_off = Snapshotter::new(network_graph.clone(), logger.clone());
@@ -2665,18 +3476,95 @@ async fn test_pruning_pitr_before_enable_while_off_starts_drain() {
 		.await;
 	assert!(rep_pitr_off.force_restamp_all);
 	assert!(!rep_pitr_off.stats.pruning_enabled);
+	assert!(!rep_pitr_off.stats.dual_endpoints);
 	assert!(rep_pitr_off.stats.drain_active);
+	assert_eq!(rep_pitr_off.stats.legacy_v2_drain_at, Some(r2 as i64));
+	assert!(!std::path::Path::new(&format!("{}/symlinks/v2/pruned", cache_path)).exists());
+
+	let client = crate::connect_to_db().await;
 	assert_eq!(
-		crate::pruning_store::read_pruning_meta(&client).await.unwrap().disabled_at,
+		crate::pruning_store::read_pruning_meta(&client).await.unwrap().legacy_v2_drain_at,
 		Some(r2 as i64)
 	);
 
 	let delta_r2 = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, r1)).unwrap();
 	rgs.update_network_graph_no_std(&delta_r2, Some(r2)).unwrap();
 	let ro = client_graph.read_only();
-	let ch1202 = ro.channel(1202).expect("PITR drain must re-announce previously excluded 1202");
+	let ch1202 = ro.channel(1202).expect("PITR legacy drain must re-announce previously excluded 1202");
 	assert_eq!(ch1202.one_to_two.as_ref().unwrap().fees.base_msat, 20);
 	assert_eq!(ch1202.two_to_one.as_ref().unwrap().fees.base_msat, 21);
+
+	// Re-enabling pruning mid-legacy-drain (!meta.pruning_active bootstrap) must preserve
+	// legacy_v2_drain_at, record zero churn, and stamp all pruned channels for delta re-entry.
+	let r3 = r2 + SLOT_3H;
+	let re_on_cfg = crate::pruning::PruningConfig {
+		max_channels: Some(2),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snap_re_on = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), re_on_cfg);
+	let rep_re_on = snap_re_on
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r3)
+		.await;
+	assert!(rep_re_on.db_matches_published);
+	assert!(!rep_re_on.force_restamp_all);
+	assert!(rep_re_on.stats.pruning_enabled);
+	assert!(rep_re_on.stats.dual_endpoints);
+	assert!(rep_re_on.stats.drain_active);
+	assert_eq!(rep_re_on.stats.legacy_v2_drain_at, Some(r2 as i64));
+	assert_eq!(rep_re_on.stats.entered_channels, 0);
+	assert_eq!(rep_re_on.stats.entered_channels_7d, 0);
+	assert_eq!(
+		crate::pruning_store::read_pruning_meta(&client).await.unwrap().legacy_v2_drain_at,
+		Some(r2 as i64)
+	);
+	let pruned_delta_r3 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_path, r2)).unwrap();
+	let pruned_client = NetworkGraph::new(Network::Bitcoin, logger.clone());
+	RapidGossipSync::new(&pruned_client, logger.clone())
+		.update_network_graph_no_std(&pruned_delta_r3, Some(r3))
+		.unwrap();
+	assert_eq!(pruned_client.read_only().channels().len(), 2);
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_snapshotter_recovers_interrupted_swap_before_reading_published_stats() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r1 = TEST_BASE_TS;
+	let r2 = r1 + SLOT_3H;
+	let t1 = (r1 - 600) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1901, 1, 2, 2_000_000, t1, t1, 10, 11).await;
+
+	let config = crate::pruning::PruningConfig {
+		max_channels: Some(2),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snapshotter = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), config);
+	let cache_path = cache_sanitizer.cache_path();
+	let scopes = [SLOT_3H, u64::MAX];
+
+	let rep1 = snapshotter
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r1)
+		.await;
+	assert!(rep1.force_restamp_all);
+
+	// Simulate Crash Point 3 from cycle 1 (snapshots already finalized, symlinks still at symlinks_pending):
+	// generate_snapshots_at must roll forward symlinks_pending BEFORE read_published_stats so db_matches_published stays true!
+	fs::rename(
+		format!("{}/symlinks", cache_path),
+		format!("{}/symlinks_pending", cache_path),
+	)
+	.unwrap();
+
+	let rep2 = snapshotter
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache_path, Some(10), r2)
+		.await;
+	assert!(rep2.db_matches_published, "recover_interrupted_swap must run before read_published_stats");
+	assert!(!rep2.force_restamp_all);
 
 	clean_test_db().await;
 }

@@ -23,17 +23,20 @@ use crate::serialization::{MutatedNodeProperties, MutatedProperties, NodeSeriali
 pub(super) type DeltaSet = BTreeMap<u64, ChannelDelta>;
 pub(super) type NodeDeltaSet = HashMap<NodeId, NodeDelta>;
 
+#[derive(Clone)]
 pub(super) struct AnnouncementDelta {
 	pub(super) seen: u32,
 	pub(super) announcement: UnsignedChannelAnnouncement,
 	pub(super) funding_sats: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct UpdateDelta {
 	pub(super) seen: u32,
 	pub(super) update: UnsignedChannelUpdate,
 }
 
+#[derive(Clone)]
 pub(super) struct DirectedUpdateDelta {
 	/// the last update we saw prior to the user-provided timestamp
 	pub(super) last_update_before_seen: Option<UpdateDelta>,
@@ -46,15 +49,42 @@ pub(super) struct DirectedUpdateDelta {
 	pub(super) serialization_update_flags: Option<u8>
 }
 
-pub(crate) struct PrunedSnapshotView {
-	pub(crate) selected_channels: Vec<u64>,
+pub(crate) struct PrunedSubsetView {
+	pub(crate) selected_channels: HashSet<u64>,
 	pub(crate) selected_nodes: HashSet<NodeId>,
 	pub(crate) channel_entered_at: HashMap<u64, u32>,
 	pub(crate) node_details_entered_at: HashMap<NodeId, Option<u32>>,
-	pub(crate) channel_enabled_flags: HashMap<u64, (bool, bool)>,
-	pub(crate) captured_node_details: HashMap<NodeId, NodeDetails>,
 }
 
+pub(crate) struct ManagedSnapshotView {
+	pub(crate) candidate_channels: Vec<u64>,
+	pub(crate) candidate_nodes: HashSet<NodeId>,
+	pub(crate) channel_enabled_flags: HashMap<u64, (bool, bool)>,
+	pub(crate) captured_node_details: HashMap<NodeId, NodeDetails>,
+	pub(crate) pruned: Option<PrunedSubsetView>,
+	pub(crate) legacy_v2_drain_at: Option<i64>,
+}
+
+pub(super) enum ChannelAnnouncementSource<'a, L: Deref>
+where
+	L::Target: Logger,
+{
+	LiveGraph(&'a NetworkGraph<L>),
+	Managed {
+		channel_ids: &'a [u64],
+		channel_enabled_flags: &'a HashMap<u64, (bool, bool)>,
+	},
+}
+
+pub(super) enum NodeUpdateSource<'a, L: Deref>
+where
+	L::Target: Logger,
+{
+	LiveGraph(&'a NetworkGraph<L>),
+	Captured(&'a HashMap<NodeId, NodeDetails>),
+}
+
+#[derive(Clone)]
 pub(super) struct ChannelDelta {
 	pub(super) announcement: Option<AnnouncementDelta>,
 	pub(super) updates: (Option<DirectedUpdateDelta>, Option<DirectedUpdateDelta>),
@@ -64,6 +94,7 @@ pub(super) struct ChannelDelta {
 	pub(super) forced_reentry: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct NodeDelta {
 	/// The most recently received, but new-to-the-client, node details
 	pub(super) latest_details: Option<NodeDetails>,
@@ -139,18 +170,28 @@ fn should_snapshot_include_reminders<L: Deref>(last_sync_timestamp: u32, current
 /// whether they had been seen before.
 /// Also include all announcements for which the first update was announced
 /// after `last_sync_timestamp`
-pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaSet, network_graph: &NetworkGraph<L>, client: &Client, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, pruning_view: Option<&PrunedSnapshotView>, logger: L) where L::Target: Logger {
+pub(super) async fn fetch_channel_announcements<L: Deref>(
+	delta_set: &mut DeltaSet,
+	source: ChannelAnnouncementSource<'_, L>,
+	client: &Client,
+	last_sync_timestamp: u32,
+	snapshot_reference_timestamp: Option<u64>,
+	logger: L,
+) where L::Target: Logger {
 	log_info!(logger, "Obtaining channel ids from network graph");
-	let channel_ids = if let Some(view) = pruning_view {
-		view.selected_channels.iter().map(|&scid| scid as i64).collect::<Vec<_>>()
-	} else {
-		let read_only_graph = network_graph.read_only();
-		log_info!(logger, "Retrieved read-only network graph copy");
-		let channel_iterator = read_only_graph.channels().unordered_iter();
-		channel_iterator
-			.filter(|c| c.1.announcement_message.is_some() && c.1.one_to_two.is_some() && c.1.two_to_one.is_some())
-			.map(|c| c.1.announcement_message.as_ref().unwrap().contents.short_channel_id as i64)
-			.collect::<Vec<_>>()
+	let channel_ids = match source {
+		ChannelAnnouncementSource::Managed { channel_ids, .. } => {
+			channel_ids.iter().map(|&scid| scid as i64).collect::<Vec<_>>()
+		}
+		ChannelAnnouncementSource::LiveGraph(network_graph) => {
+			let read_only_graph = network_graph.read_only();
+			log_info!(logger, "Retrieved read-only network graph copy");
+			let channel_iterator = read_only_graph.channels().unordered_iter();
+			channel_iterator
+				.filter(|c| c.1.announcement_message.is_some() && c.1.one_to_two.is_some() && c.1.two_to_one.is_some())
+				.map(|c| c.1.announcement_message.as_ref().unwrap().contents.short_channel_id as i64)
+				.collect::<Vec<_>>()
+		}
 	};
 	#[cfg(test)]
 	log_info!(logger, "Channel IDs: {:?}", channel_ids);
@@ -185,13 +226,6 @@ pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaS
 			funding_sats,
 			seen: current_seen_timestamp,
 		});
-		if let Some(view) = pruning_view {
-			if last_sync_timestamp > 0
-				&& view.channel_entered_at.get(&scid).copied().map_or(false, |ts| ts >= last_sync_timestamp)
-			{
-				current_channel_delta.forced_reentry = true;
-			}
-		}
 
 		announcement_count += 1;
 	}
@@ -328,15 +362,18 @@ pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaS
 				(*current_channel_delta).requires_reminder = true;
 				older_latest_directional_update_count += 1;
 
-				let enabled_flags = if let Some(view) = pruning_view {
-					view.channel_enabled_flags.get(&scid).copied()
-				} else {
-					network_graph.read_only().channel(scid).and_then(|current_channel_info| {
-						match (current_channel_info.one_to_two.as_ref(), current_channel_info.two_to_one.as_ref()) {
-							(Some(one_to_two), Some(two_to_one)) => Some((one_to_two.enabled, two_to_one.enabled)),
-							_ => None,
-						}
-					})
+				let enabled_flags = match source {
+					ChannelAnnouncementSource::Managed { channel_enabled_flags, .. } => {
+						channel_enabled_flags.get(&scid).copied()
+					}
+					ChannelAnnouncementSource::LiveGraph(network_graph) => {
+						network_graph.read_only().channel(scid).and_then(|current_channel_info| {
+							match (current_channel_info.one_to_two.as_ref(), current_channel_info.two_to_one.as_ref()) {
+								(Some(one_to_two), Some(two_to_one)) => Some((one_to_two.enabled, two_to_one.enabled)),
+								_ => None,
+							}
+						})
+					}
 				};
 				if let Some((dir0_enabled, dir1_enabled)) = enabled_flags {
 					let dir0_flags: u8 = if dir0_enabled { 0 } else { 2 };
@@ -535,16 +572,21 @@ pub(super) async fn fetch_channel_updates<L: Deref>(delta_set: &mut DeltaSet, cl
 	log_info!(logger, "Fetched + processed intermediate rows ({}) (delta size: {}): {:?}", intermediate_update_count, delta_set.len(), start.elapsed());
 }
 
-pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &NetworkGraph<L>, client: &Client, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, pruning_view: Option<&PrunedSnapshotView>, logger: L) -> NodeDeltaSet where L::Target: Logger {
+pub(super) async fn fetch_node_updates<L: Deref + Clone>(
+	source: NodeUpdateSource<'_, L>,
+	client: &Client,
+	last_sync_timestamp: u32,
+	snapshot_reference_timestamp: Option<u64>,
+	logger: L,
+) -> NodeDeltaSet where L::Target: Logger {
 	let start = Instant::now();
 	let last_sync_timestamp_float = last_sync_timestamp as f64;
 
-	let mut delta_set: NodeDeltaSet = if let Some(view) = pruning_view {
-		view.selected_nodes
+	let mut delta_set: NodeDeltaSet = match source {
+		NodeUpdateSource::Captured(captured_node_details) => captured_node_details
 			.iter()
-			.filter_map(|node_id| {
-				let details = view.captured_node_details.get(node_id)?;
-				Some((
+			.map(|(node_id, details)| {
+				(
 					*node_id,
 					NodeDelta {
 						latest_details: Some(details.clone()),
@@ -552,28 +594,29 @@ pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &Network
 						last_details_before_seen: None,
 						forced_reentry: false,
 					},
-				))
+				)
 			})
-			.collect()
-	} else {
-		let read_only_graph = network_graph.read_only();
-		read_only_graph.nodes().unordered_iter().flat_map(|(node_id, node_info)| {
-			let details: NodeDetails = if let Some(details) = node_info.announcement_info.as_ref() {
-				NodeDetails {
-					seen: None,
-					features: details.features().clone(),
-					addresses: details.addresses().into_iter().cloned().collect(),
-				}
-			} else {
-				return None;
-			};
-			Some((node_id.clone(), NodeDelta {
-				latest_details: Some(details),
-				strategy: None,
-				last_details_before_seen: None,
-				forced_reentry: false,
-			}))
-		}).collect()
+			.collect(),
+		NodeUpdateSource::LiveGraph(network_graph) => {
+			let read_only_graph = network_graph.read_only();
+			read_only_graph.nodes().unordered_iter().flat_map(|(node_id, node_info)| {
+				let details: NodeDetails = if let Some(details) = node_info.announcement_info.as_ref() {
+					NodeDetails {
+						seen: None,
+						features: details.features().clone(),
+						addresses: details.addresses().into_iter().cloned().collect(),
+					}
+				} else {
+					return None;
+				};
+				Some((node_id.clone(), NodeDelta {
+					latest_details: Some(details),
+					strategy: None,
+					last_details_before_seen: None,
+					forced_reentry: false,
+				}))
+			}).collect()
+		}
 	};
 
 	let node_ids: Vec<String> = delta_set.keys().into_iter().map(|id| id.as_slice().to_lower_hex_string()).collect();
@@ -733,30 +776,6 @@ pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &Network
 		previous_node_id = Some(node_id);
 	}
 	log_info!(logger, "Fetched + processed intermediate node announcement rows ({}) (delta size: {}): {:?}", intermediate_update_count, delta_set.len(), start.elapsed());
-
-	if let Some(view) = pruning_view {
-		if last_sync_timestamp == 0 {
-			for node_delta in delta_set.values_mut() {
-				if node_delta.latest_details.is_some() {
-					node_delta.strategy = Some(NodeSerializationStrategy::Full);
-				}
-			}
-		} else {
-			for (node_id, node_delta) in delta_set.iter_mut() {
-				if node_delta.latest_details.is_some()
-					&& view
-						.node_details_entered_at
-						.get(node_id)
-						.copied()
-						.flatten()
-						.map_or(false, |ts| ts >= last_sync_timestamp)
-				{
-					node_delta.strategy = Some(NodeSerializationStrategy::Full);
-					node_delta.forced_reentry = true;
-				}
-			}
-		}
-	}
 
 	delta_set
 }

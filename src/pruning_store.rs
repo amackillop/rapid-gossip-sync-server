@@ -15,7 +15,7 @@ use tokio_postgres::Client;
 use crate::config;
 use crate::pruning::{PrevChannelState, PrevNodeState, PreviousPrunedState};
 
-pub(crate) const PRUNING_STATE_VERSION: i32 = 1;
+pub(crate) const PRUNING_STATE_VERSION: i32 = 2;
 pub(crate) const CHURN_WINDOW_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub(crate) struct PruningMetaRow {
 	pub(crate) max_published_reference: i64,
 	pub(crate) last_publish_nonce: i64,
 	pub(crate) last_update_time: i64,
-	pub(crate) disabled_at: Option<i64>,
+	pub(crate) legacy_v2_drain_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +45,10 @@ pub(crate) struct SnapshotStats {
 	pub(crate) publish_nonce: i64,
 	pub(crate) pruning_enabled: bool,
 	pub(crate) drain_active: bool,
+	pub(crate) dual_endpoints: bool,
+	pub(crate) legacy_v2_drain_at: Option<i64>,
+	/// True only when parsed from a pre-dual-endpoint 22-field JSON lacking `dual_endpoints`.
+	pub(crate) from_legacy_v1_stats: bool,
 	pub(crate) candidate_channels: usize,
 	pub(crate) kept_channels: usize,
 	pub(crate) max_channels: Option<usize>,
@@ -117,6 +121,13 @@ impl SnapshotStats {
 			}
 		}
 
+		fn opt_i64_json(value: Option<i64>) -> String {
+			match value {
+				Some(v) => v.to_string(),
+				None => "null".to_string(),
+			}
+		}
+
 		format!(
 			"{{\n\
 \x20\x20\"reference_timestamp\": {},\n\
@@ -125,6 +136,8 @@ impl SnapshotStats {
 \x20\x20\"publish_nonce\": {},\n\
 \x20\x20\"pruning_enabled\": {},\n\
 \x20\x20\"drain_active\": {},\n\
+\x20\x20\"dual_endpoints\": {},\n\
+\x20\x20\"legacy_v2_drain_at\": {},\n\
 \x20\x20\"candidate_channels\": {},\n\
 \x20\x20\"kept_channels\": {},\n\
 \x20\x20\"max_channels\": {},\n\
@@ -148,6 +161,8 @@ impl SnapshotStats {
 			self.publish_nonce,
 			self.pruning_enabled,
 			self.drain_active,
+			self.dual_endpoints,
+			opt_i64_json(self.legacy_v2_drain_at),
 			self.candidate_channels,
 			self.kept_channels,
 			opt_usize_json(self.max_channels),
@@ -177,6 +192,8 @@ impl SnapshotStats {
 		let mut publish_nonce: Option<i64> = None;
 		let mut pruning_enabled: Option<bool> = None;
 		let mut drain_active: Option<bool> = None;
+		let mut dual_endpoints: Option<bool> = None;
+		let mut legacy_v2_drain_at: Option<Option<i64>> = None;
 		let mut candidate_channels: Option<usize> = None;
 		let mut kept_channels: Option<usize> = None;
 		let mut max_channels: Option<Option<usize>> = None;
@@ -214,6 +231,12 @@ impl SnapshotStats {
 				}
 				"drain_active" => {
 					drain_active = Some(parse_bool_field("drain_active", &raw_value)?);
+				}
+				"dual_endpoints" => {
+					dual_endpoints = Some(parse_bool_field("dual_endpoints", &raw_value)?);
+				}
+				"legacy_v2_drain_at" => {
+					legacy_v2_drain_at = Some(parse_opt_i64_field("legacy_v2_drain_at", &raw_value)?);
 				}
 				"candidate_channels" => {
 					candidate_channels = Some(parse_usize_field("candidate_channels", &raw_value)?);
@@ -267,6 +290,20 @@ impl SnapshotStats {
 			}
 		}
 
+		let (dual_endpoints, legacy_v2_drain_at, from_legacy_v1_stats) =
+			match (dual_endpoints, legacy_v2_drain_at) {
+				(None, None) => (false, None, true),
+				(Some(dual), Some(drain_at)) => (dual, drain_at, false),
+				(Some(_), None) => {
+					return Err(SnapshotStatsParseError::MissingField {
+						field: "legacy_v2_drain_at",
+					});
+				}
+				(None, Some(_)) => {
+					return Err(SnapshotStatsParseError::MissingField { field: "dual_endpoints" });
+				}
+			};
+
 		Ok(SnapshotStats {
 			reference_timestamp: reference_timestamp
 				.ok_or(SnapshotStatsParseError::MissingField { field: "reference_timestamp" })?,
@@ -281,6 +318,9 @@ impl SnapshotStats {
 				.ok_or(SnapshotStatsParseError::MissingField { field: "pruning_enabled" })?,
 			drain_active: drain_active
 				.ok_or(SnapshotStatsParseError::MissingField { field: "drain_active" })?,
+			dual_endpoints,
+			legacy_v2_drain_at,
+			from_legacy_v1_stats,
 			candidate_channels: candidate_channels
 				.ok_or(SnapshotStatsParseError::MissingField { field: "candidate_channels" })?,
 			kept_channels: kept_channels
@@ -472,6 +512,17 @@ fn parse_opt_usize_field(
 	}
 }
 
+fn parse_opt_i64_field(
+	field: &'static str,
+	raw: &str,
+) -> Result<Option<i64>, SnapshotStatsParseError> {
+	if raw == "null" {
+		Ok(None)
+	} else {
+		parse_i64_field(field, raw).map(Some)
+	}
+}
+
 fn parse_bool_field(field: &'static str, raw: &str) -> Result<bool, SnapshotStatsParseError> {
 	match raw {
 		"true" => Ok(true),
@@ -492,6 +543,8 @@ pub(crate) enum SnapshotBranch {
 		forward_gap: bool,
 		backward_step: bool,
 		force_restamp_all: bool,
+		upgraded_from_single_endpoint: bool,
+		existing_legacy_v2_drain: Option<i64>,
 	},
 }
 
@@ -503,8 +556,17 @@ pub(crate) fn evaluate_publish_guard(
 	reference_timestamp: u32,
 	snapshot_interval: u64,
 ) -> SnapshotBranch {
-	let disk_had_pruning =
-		published_stats.map_or(false, |s| s.pruning_enabled || s.drain_active);
+	let upgraded_from_single_endpoint = meta.map_or(false, |m| m.state_version == 1)
+		|| published_stats.map_or(false, |s| {
+			s.from_legacy_v1_stats && (s.pruning_enabled || s.drain_active)
+		});
+	let existing_legacy_v2_drain = [
+		meta.and_then(|m| m.legacy_v2_drain_at),
+		published_stats.and_then(|s| s.legacy_v2_drain_at),
+	]
+	.into_iter()
+	.flatten()
+	.max();
 	let next_max_published_reference = [
 		i64::from(reference_timestamp),
 		meta.map_or(0, |m| m.max_published_reference),
@@ -515,7 +577,11 @@ pub(crate) fn evaluate_publish_guard(
 	.max()
 	.unwrap();
 
-	if !config_active && meta.is_none() && !disk_had_pruning {
+	if !config_active
+		&& meta.is_none()
+		&& !upgraded_from_single_endpoint
+		&& existing_legacy_v2_drain.is_none()
+	{
 		return SnapshotBranch::Unpruned {
 			max_published_reference: next_max_published_reference,
 		};
@@ -524,6 +590,7 @@ pub(crate) fn evaluate_publish_guard(
 	let db_matches_published = match (meta, published_stats, published_update_time) {
 		(Some(m), Some(s), Some(ut)) => {
 			m.state_version == PRUNING_STATE_VERSION
+				&& !s.from_legacy_v1_stats
 				&& s.publish_nonce == m.last_publish_nonce
 				&& s.reference_timestamp == m.last_reference_timestamp
 				&& ut == m.last_update_time
@@ -547,26 +614,26 @@ pub(crate) fn evaluate_publish_guard(
 		forward_gap,
 		backward_step,
 		force_restamp_all,
+		upgraded_from_single_endpoint,
+		existing_legacy_v2_drain,
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DrainDecision {
-	PruningActive,
-	Draining { disabled_at: i64 },
-	Complete,
-}
-
-pub(crate) fn evaluate_drain_decision(
-	config_active: bool,
-	meta_disabled_at: Option<i64>,
-	force_restamp_all: bool,
+pub(crate) fn evaluate_legacy_v2_drain(
+	upgraded_from_single_endpoint: bool,
+	existing_legacy_v2_drain: Option<i64>,
+	forward_gap: bool,
+	backward_step: bool,
 	reference_timestamp: u32,
 	stamp_ts: u32,
 	snapshot_scopes: &[u64],
-) -> DrainDecision {
-	if config_active {
-		return DrainDecision::PruningActive;
+) -> Option<i64> {
+	if upgraded_from_single_endpoint {
+		return Some(std::cmp::max(existing_legacy_v2_drain.unwrap_or(0), i64::from(stamp_ts)));
+	}
+	let prev_drain = existing_legacy_v2_drain?;
+	if backward_step {
+		return Some(std::cmp::max(prev_drain, i64::from(stamp_ts)));
 	}
 	let max_finite_scope = snapshot_scopes
 		.iter()
@@ -575,15 +642,12 @@ pub(crate) fn evaluate_drain_decision(
 		.max()
 		.unwrap_or(0);
 	let drain_horizon = std::cmp::max(2 * u64::from(config::MAX_SNAPSHOT_SCOPE), max_finite_scope);
-	let next_disabled_at = if force_restamp_all {
-		i64::from(stamp_ts)
+	if i64::from(reference_timestamp).saturating_sub(prev_drain) > drain_horizon as i64
+		&& !forward_gap
+	{
+		None
 	} else {
-		meta_disabled_at.unwrap_or_else(|| i64::from(stamp_ts))
-	};
-	if i64::from(reference_timestamp).saturating_sub(next_disabled_at) <= drain_horizon as i64 {
-		DrainDecision::Draining { disabled_at: next_disabled_at }
-	} else {
-		DrainDecision::Complete
+		Some(prev_drain)
 	}
 }
 
@@ -697,28 +761,67 @@ pub(crate) async fn pruning_meta_table_exists(client: &Client) -> bool {
 	row.get(0)
 }
 
+async fn pruning_meta_has_legacy_v2_drain_col(client: &Client) -> bool {
+	let row = client
+		.query_one(
+			"SELECT EXISTS ( \
+				SELECT 1 FROM pg_attribute \
+				WHERE attrelid = to_regclass(format('%I.rgs_pruning_meta', current_schema())) \
+				  AND attname = 'legacy_v2_drain_at' \
+				  AND NOT attisdropped \
+			 )",
+			&[],
+		)
+		.await
+		.unwrap();
+	row.get(0)
+}
+
 pub(crate) async fn read_pruning_meta(client: &Client) -> Option<PruningMetaRow> {
 	if !pruning_meta_table_exists(client).await {
 		return None;
 	}
-	let row = client
-		.query_opt(
-			"SELECT state_version, pruning_active, last_reference_timestamp, \
-			 max_published_reference, last_publish_nonce, last_update_time, disabled_at \
-			 FROM rgs_pruning_meta WHERE id = 1",
-			&[],
-		)
-		.await
-		.unwrap()?;
-	Some(PruningMetaRow {
-		state_version: row.get("state_version"),
-		pruning_active: row.get("pruning_active"),
-		last_reference_timestamp: row.get("last_reference_timestamp"),
-		max_published_reference: row.get("max_published_reference"),
-		last_publish_nonce: row.get("last_publish_nonce"),
-		last_update_time: row.get("last_update_time"),
-		disabled_at: row.get("disabled_at"),
-	})
+	// Check pg_attribute before querying so reading a v1 table stays DDL-free.
+	if pruning_meta_has_legacy_v2_drain_col(client).await {
+		let row = client
+			.query_opt(
+				"SELECT state_version, pruning_active, last_reference_timestamp, \
+				 max_published_reference, last_publish_nonce, last_update_time, \
+				 legacy_v2_drain_at \
+				 FROM rgs_pruning_meta WHERE id = 1",
+				&[],
+			)
+			.await
+			.unwrap()?;
+		Some(PruningMetaRow {
+			state_version: row.get("state_version"),
+			pruning_active: row.get("pruning_active"),
+			last_reference_timestamp: row.get("last_reference_timestamp"),
+			max_published_reference: row.get("max_published_reference"),
+			last_publish_nonce: row.get("last_publish_nonce"),
+			last_update_time: row.get("last_update_time"),
+			legacy_v2_drain_at: row.get("legacy_v2_drain_at"),
+		})
+	} else {
+		let row = client
+			.query_opt(
+				"SELECT state_version, pruning_active, last_reference_timestamp, \
+				 max_published_reference, last_publish_nonce, last_update_time \
+				 FROM rgs_pruning_meta WHERE id = 1",
+				&[],
+			)
+			.await
+			.unwrap()?;
+		Some(PruningMetaRow {
+			state_version: row.get("state_version"),
+			pruning_active: row.get("pruning_active"),
+			last_reference_timestamp: row.get("last_reference_timestamp"),
+			max_published_reference: row.get("max_published_reference"),
+			last_publish_nonce: row.get("last_publish_nonce"),
+			last_update_time: row.get("last_update_time"),
+			legacy_v2_drain_at: None,
+		})
+	}
 }
 
 pub(crate) async fn ensure_pruning_tables(client: &Client) {
@@ -733,7 +836,8 @@ pub(crate) async fn ensure_pruning_tables(client: &Client) {
 				max_published_reference bigint NOT NULL,
 				last_publish_nonce bigint NOT NULL,
 				last_update_time bigint NOT NULL,
-				disabled_at bigint
+				disabled_at bigint,
+				legacy_v2_drain_at bigint
 			);
 			CREATE TABLE IF NOT EXISTS rgs_pruned_channels (
 				short_channel_id bigint PRIMARY KEY,
@@ -756,6 +860,17 @@ pub(crate) async fn ensure_pruning_tables(client: &Client) {
 		)
 		.await
 		.unwrap();
+
+	// Guard ALTER TABLE behind a catalog check to avoid per-cycle ACCESS EXCLUSIVE locks.
+	if !pruning_meta_has_legacy_v2_drain_col(client).await {
+		client
+			.execute(
+				"ALTER TABLE rgs_pruning_meta ADD COLUMN IF NOT EXISTS legacy_v2_drain_at bigint",
+				&[],
+			)
+			.await
+			.unwrap();
+	}
 }
 
 pub(crate) async fn load_previous_pruned_state(client: &Client) -> PreviousPrunedState {
@@ -990,11 +1105,28 @@ pub(crate) async fn commit_pruning_state(
 		}
 	}
 
+	upsert_pruning_meta_tx(&tx, meta_row).await;
+	tx.commit().await.unwrap();
+}
+
+pub(crate) async fn commit_legacy_drain_meta(client: &mut Client, meta_row: &PruningMetaRow) {
+	let tx = client.transaction().await.unwrap();
+	// Use DELETE instead of TRUNCATE to avoid per-cycle ACCESS EXCLUSIVE locks during pg_dump.
+	tx.execute("DELETE FROM rgs_pruned_channels", &[]).await.unwrap();
+	tx.execute("DELETE FROM rgs_pruned_nodes", &[]).await.unwrap();
+	tx.execute("DELETE FROM rgs_pruning_events", &[]).await.unwrap();
+	upsert_pruning_meta_tx(&tx, meta_row).await;
+	tx.commit().await.unwrap();
+}
+
+async fn upsert_pruning_meta_tx(tx: &tokio_postgres::Transaction<'_>, meta_row: &PruningMetaRow) {
+	// Keep disabled_at column written as NULL so downgrades to state_version=1 readers succeed.
 	tx.execute(
 		"INSERT INTO rgs_pruning_meta ( \
 		     id, state_version, pruning_active, last_reference_timestamp, \
-		     max_published_reference, last_publish_nonce, last_update_time, disabled_at \
-		 ) VALUES (1, $1, $2, $3, $4, $5, $6, $7) \
+		     max_published_reference, last_publish_nonce, last_update_time, disabled_at, \
+		     legacy_v2_drain_at \
+		 ) VALUES (1, $1, $2, $3, $4, $5, $6, NULL, $7) \
 		 ON CONFLICT (id) DO UPDATE SET \
 		     state_version = EXCLUDED.state_version, \
 		     pruning_active = EXCLUDED.pruning_active, \
@@ -1002,7 +1134,8 @@ pub(crate) async fn commit_pruning_state(
 		     max_published_reference = EXCLUDED.max_published_reference, \
 		     last_publish_nonce = EXCLUDED.last_publish_nonce, \
 		     last_update_time = EXCLUDED.last_update_time, \
-		     disabled_at = EXCLUDED.disabled_at",
+		     disabled_at = NULL, \
+		     legacy_v2_drain_at = EXCLUDED.legacy_v2_drain_at",
 		&[
 			&meta_row.state_version,
 			&meta_row.pruning_active,
@@ -1010,13 +1143,11 @@ pub(crate) async fn commit_pruning_state(
 			&meta_row.max_published_reference,
 			&meta_row.last_publish_nonce,
 			&meta_row.last_update_time,
-			&meta_row.disabled_at,
+			&meta_row.legacy_v2_drain_at,
 		],
 	)
 	.await
 	.unwrap();
-
-	tx.commit().await.unwrap();
 }
 
 pub(crate) async fn clear_pruning_state(client: &mut Client) {
@@ -1043,6 +1174,9 @@ mod tests {
 			publish_nonce: 849_201_749_201_748_192,
 			pruning_enabled: true,
 			drain_active: false,
+			dual_endpoints: true,
+			legacy_v2_drain_at: None,
+			from_legacy_v1_stats: false,
 			candidate_channels: 38_412,
 			kept_channels: 26_000,
 			max_channels,
@@ -1070,7 +1204,7 @@ mod tests {
 			max_published_reference: 1_767_225_600,
 			last_publish_nonce: 849_201_749_201_748_192,
 			last_update_time: 1_767_225_612,
-			disabled_at: None,
+			legacy_v2_drain_at: None,
 		}
 	}
 
@@ -1080,13 +1214,83 @@ mod tests {
 		let json = bounded.to_json();
 		assert!(json.contains("\"max_channels\": 26000"));
 		assert!(json.contains("\"max_nodes\": 6500"));
+		assert!(json.contains("\"dual_endpoints\": true"));
+		assert!(json.contains("\"legacy_v2_drain_at\": null"));
 		assert_eq!(SnapshotStats::from_json(&json), Ok(bounded));
 
-		let unbounded = sample_stats(None, None);
-		let json_null = unbounded.to_json();
-		assert!(json_null.contains("\"max_channels\": null"));
-		assert!(json_null.contains("\"max_nodes\": null"));
-		assert_eq!(SnapshotStats::from_json(&json_null), Ok(unbounded));
+		let mut draining = sample_stats(None, None);
+		draining.dual_endpoints = false;
+		draining.drain_active = true;
+		draining.legacy_v2_drain_at = Some(1_767_225_600);
+		let json_drain = draining.to_json();
+		assert!(json_drain.contains("\"max_channels\": null"));
+		assert!(json_drain.contains("\"max_nodes\": null"));
+		assert!(json_drain.contains("\"dual_endpoints\": false"));
+		assert!(json_drain.contains("\"legacy_v2_drain_at\": 1767225600"));
+		assert_eq!(SnapshotStats::from_json(&json_drain), Ok(draining));
+	}
+
+	#[test]
+	fn snapshot_stats_json_backward_compat_with_legacy_v1_22_field_json() {
+		let legacy_json = "{\n\
+  \"reference_timestamp\": 1767225600,\n\
+  \"max_published_reference\": 1767236400,\n\
+  \"update_time\": 1767225612,\n\
+  \"publish_nonce\": 849201749201748192,\n\
+  \"pruning_enabled\": true,\n\
+  \"drain_active\": false,\n\
+  \"candidate_channels\": 38412,\n\
+  \"kept_channels\": 26000,\n\
+  \"max_channels\": 26000,\n\
+  \"candidate_nodes\": 9120,\n\
+  \"kept_nodes\": 6500,\n\
+  \"max_nodes\": 6500,\n\
+  \"pinned_nodes_count\": 1,\n\
+  \"pinned_channels\": 14,\n\
+  \"entered_channels\": 42,\n\
+  \"evicted_channels\": 41,\n\
+  \"entered_nodes\": 5,\n\
+  \"evicted_nodes\": 4,\n\
+  \"entered_channels_7d\": 318,\n\
+  \"evicted_channels_7d\": 310,\n\
+  \"entered_nodes_7d\": 37,\n\
+  \"evicted_nodes_7d\": 35\n\
+}\n";
+		let parsed = SnapshotStats::from_json(legacy_json).unwrap();
+		assert!(!parsed.dual_endpoints);
+		assert_eq!(parsed.legacy_v2_drain_at, None);
+		assert!(parsed.from_legacy_v1_stats);
+		assert!(parsed.pruning_enabled);
+
+		// Partial presence of only one of the two v2 fields must be rejected.
+		let valid = sample_stats(Some(10), Some(4)).to_json();
+		let missing_drain_at = valid.replace("  \"legacy_v2_drain_at\": null,\n", "");
+		assert_eq!(
+			SnapshotStats::from_json(&missing_drain_at),
+			Err(SnapshotStatsParseError::MissingField { field: "legacy_v2_drain_at" })
+		);
+		let missing_dual = valid.replace("  \"dual_endpoints\": true,\n", "");
+		assert_eq!(
+			SnapshotStats::from_json(&missing_dual),
+			Err(SnapshotStatsParseError::MissingField { field: "dual_endpoints" })
+		);
+		let bad_dual = valid.replace("\"dual_endpoints\": true", "\"dual_endpoints\": 1");
+		assert_eq!(
+			SnapshotStats::from_json(&bad_dual),
+			Err(SnapshotStatsParseError::InvalidFieldValue {
+				field: "dual_endpoints",
+				value: "1".to_string(),
+			})
+		);
+		let bad_drain_at =
+			valid.replace("\"legacy_v2_drain_at\": null", "\"legacy_v2_drain_at\": true");
+		assert_eq!(
+			SnapshotStats::from_json(&bad_drain_at),
+			Err(SnapshotStatsParseError::InvalidFieldValue {
+				field: "legacy_v2_drain_at",
+				value: "true".to_string(),
+			})
+		);
 	}
 
 	#[test]
@@ -1131,10 +1335,11 @@ mod tests {
 	}
 
 	#[test]
-	fn publish_guard_selects_unpruned_branch_only_when_no_config_no_meta_no_disk_pruning() {
+	fn publish_guard_selects_unpruned_branch_for_pure_dual_off_without_meta() {
 		let unpruned_stats = SnapshotStats {
 			pruning_enabled: false,
 			drain_active: false,
+			dual_endpoints: false,
 			..sample_stats(None, None)
 		};
 		assert_eq!(
@@ -1149,14 +1354,33 @@ mod tests {
 			SnapshotBranch::Unpruned { max_published_reference: 1_767_236_400 }
 		);
 
-		// Disk had pruning_enabled=true -> forces Managed even when config is off and DB meta is absent.
-		let disk_pruned = sample_stats(Some(26_000), Some(6_500));
+		// Crash between clear_pruning_state and swap on a pure v2 host leaves v2 disk stats
+		// with pruning_enabled=true and legacy_v2_drain_at=None -> enters Unpruned cleanly.
+		let v2_disk_pruned = sample_stats(Some(26_000), Some(6_500));
 		assert_eq!(
 			evaluate_publish_guard(
 				false,
 				None,
-				Some(&disk_pruned),
-				Some(disk_pruned.update_time),
+				Some(&v2_disk_pruned),
+				Some(v2_disk_pruned.update_time),
+				1_767_236_400,
+				10_800,
+			),
+			SnapshotBranch::Unpruned { max_published_reference: 1_767_236_400 }
+		);
+
+		// Legacy v1 disk stats with pruning_enabled=true and no DB meta (PITR) -> Managed + upgraded.
+		let legacy_v1_disk = SnapshotStats {
+			dual_endpoints: false,
+			from_legacy_v1_stats: true,
+			..sample_stats(Some(26_000), Some(6_500))
+		};
+		assert_eq!(
+			evaluate_publish_guard(
+				false,
+				None,
+				Some(&legacy_v1_disk),
+				Some(legacy_v1_disk.update_time),
 				1_767_236_400,
 				10_800,
 			),
@@ -1167,8 +1391,147 @@ mod tests {
 				forward_gap: false,
 				backward_step: false,
 				force_restamp_all: true,
+				upgraded_from_single_endpoint: true,
+				existing_legacy_v2_drain: None,
 			}
 		);
+	}
+
+	#[test]
+	fn publish_guard_upgraded_detection_and_disk_meta_drain_merge() {
+		let d0 = 1_767_225_600i64;
+		let r_next = (d0 + 10_800) as u32;
+
+		// 1. Normal v1 -> v2 upgrade via meta.state_version == 1.
+		let v1_meta = PruningMetaRow { state_version: 1, ..sample_meta() };
+		let legacy_v1_disk = SnapshotStats {
+			dual_endpoints: false,
+			from_legacy_v1_stats: true,
+			max_published_reference: d0,
+			..sample_stats(Some(26_000), Some(6_500))
+		};
+		assert_eq!(
+			evaluate_publish_guard(
+				true,
+				Some(&v1_meta),
+				Some(&legacy_v1_disk),
+				Some(v1_meta.last_update_time),
+				r_next,
+				10_800,
+			),
+			SnapshotBranch::Managed {
+				next_max_published_reference: i64::from(r_next),
+				stamp_ts: r_next,
+				db_matches_published: false,
+				forward_gap: false,
+				backward_step: false,
+				force_restamp_all: true,
+				upgraded_from_single_endpoint: true,
+				existing_legacy_v2_drain: None,
+			}
+		);
+
+		// 2. Cycle 2 of legacy drain does not re-trigger upgraded_from_single_endpoint.
+		let v2_draining_meta = PruningMetaRow {
+			legacy_v2_drain_at: Some(d0),
+			..sample_meta()
+		};
+		let v2_draining_disk = SnapshotStats {
+			drain_active: true,
+			legacy_v2_drain_at: Some(d0),
+			max_published_reference: d0,
+			..sample_stats(Some(26_000), Some(6_500))
+		};
+		assert_eq!(
+			evaluate_publish_guard(
+				true,
+				Some(&v2_draining_meta),
+				Some(&v2_draining_disk),
+				Some(v2_draining_meta.last_update_time),
+				r_next,
+				10_800,
+			),
+			SnapshotBranch::Managed {
+				next_max_published_reference: i64::from(r_next),
+				stamp_ts: r_next,
+				db_matches_published: true,
+				forward_gap: false,
+				backward_step: false,
+				force_restamp_all: false,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: Some(d0),
+			}
+		);
+
+		// 3. Compound v2 -> v1 -> PITR to v2 backup -> v2: disk has legacy v1 stats while DB has v2.
+		let v2_backup_meta = sample_meta();
+		assert_eq!(
+			evaluate_publish_guard(
+				true,
+				Some(&v2_backup_meta),
+				Some(&legacy_v1_disk),
+				Some(v2_backup_meta.last_update_time),
+				r_next,
+				10_800,
+			),
+			SnapshotBranch::Managed {
+				next_max_published_reference: i64::from(r_next),
+				stamp_ts: r_next,
+				db_matches_published: false,
+				forward_gap: false,
+				backward_step: false,
+				force_restamp_all: true,
+				upgraded_from_single_endpoint: true,
+				existing_legacy_v2_drain: None,
+			}
+		);
+
+		// 4. Compound v2 -> v1 -> v2 (drain D0) -> PITR to first v2 backup (meta has legacy=None):
+		// disk carries legacy_v2_drain_at=Some(D0) into existing_legacy_v2_drain.
+		assert_eq!(
+			evaluate_publish_guard(
+				false,
+				Some(&v2_backup_meta),
+				Some(&v2_draining_disk),
+				Some(v2_backup_meta.last_update_time),
+				r_next,
+				10_800,
+			),
+			SnapshotBranch::Managed {
+				next_max_published_reference: i64::from(r_next),
+				stamp_ts: r_next,
+				db_matches_published: true,
+				forward_gap: false,
+				backward_step: false,
+				force_restamp_all: false,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: Some(d0),
+			}
+		);
+
+		// 5. Max merge picks the larger timestamp when both meta and disk carry legacy_v2_drain_at.
+		let meta_earlier = PruningMetaRow {
+			legacy_v2_drain_at: Some(d0),
+			..sample_meta()
+		};
+		let disk_later = SnapshotStats {
+			legacy_v2_drain_at: Some(d0 + 3600),
+			max_published_reference: d0,
+			..sample_stats(Some(26_000), Some(6_500))
+		};
+		match evaluate_publish_guard(
+			true,
+			Some(&meta_earlier),
+			Some(&disk_later),
+			Some(meta_earlier.last_update_time),
+			r_next,
+			10_800,
+		) {
+			SnapshotBranch::Managed { existing_legacy_v2_drain, .. } => {
+				assert_eq!(existing_legacy_v2_drain, Some(d0 + 3600));
+			}
+			other => panic!("expected Managed, got {:?}", other),
+		}
 	}
 
 	#[test]
@@ -1193,6 +1556,8 @@ mod tests {
 				forward_gap: false,
 				backward_step: false,
 				force_restamp_all: false,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: None,
 			}
 		);
 
@@ -1212,6 +1577,8 @@ mod tests {
 				forward_gap: false,
 				backward_step: false,
 				force_restamp_all: false,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: None,
 			}
 		);
 
@@ -1233,6 +1600,8 @@ mod tests {
 				forward_gap: false,
 				backward_step: false,
 				force_restamp_all: true,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: None,
 			}
 		);
 
@@ -1252,6 +1621,8 @@ mod tests {
 				forward_gap: false,
 				backward_step: false,
 				force_restamp_all: true,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: None,
 			}
 		);
 
@@ -1271,6 +1642,8 @@ mod tests {
 				forward_gap: true,
 				backward_step: false,
 				force_restamp_all: true,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: None,
 			}
 		);
 
@@ -1290,6 +1663,8 @@ mod tests {
 				forward_gap: false,
 				backward_step: true,
 				force_restamp_all: true,
+				upgraded_from_single_endpoint: false,
+				existing_legacy_v2_drain: None,
 			}
 		);
 	}
@@ -1304,49 +1679,56 @@ mod tests {
 	}
 
 	#[test]
-	fn drain_decision_respects_horizon_restamp_and_re_enable() {
+	fn legacy_v2_drain_horizon_expiry_forward_jump_and_backward_step() {
 		let day = 86_400u64;
 		let scopes = [day, 2 * day, 4 * day, 8 * day, 16 * day, 32 * day, u64::MAX];
 		let d0 = 1_767_225_600u32;
 
+		// Upgrade initializes drain anchor to stamp_ts.
 		assert_eq!(
-			evaluate_drain_decision(true, Some(i64::from(d0)), false, d0 + 86_400, d0 + 86_400, &scopes),
-			DrainDecision::PruningActive
+			evaluate_legacy_v2_drain(true, None, false, false, d0, d0, &scopes),
+			Some(i64::from(d0))
 		);
 
-		assert_eq!(
-			evaluate_drain_decision(false, None, false, d0, d0, &scopes),
-			DrainDecision::Draining { disabled_at: i64::from(d0) }
-		);
+		// Pure v2 host (no existing drain) never enters drain, even on forward_gap or backward_step.
+		assert_eq!(evaluate_legacy_v2_drain(false, None, true, false, d0 + 100 * day as u32, d0 + 100 * day as u32, &scopes), None);
+		assert_eq!(evaluate_legacy_v2_drain(false, None, false, true, d0, d0 + 365 * day as u32, &scopes), None);
 
+		// Day 42 stays active; Day 43 expires cleanly to None.
 		let d42 = d0 + 42 * day as u32;
 		assert_eq!(
-			evaluate_drain_decision(false, Some(i64::from(d0)), false, d42, d42, &scopes),
-			DrainDecision::Draining { disabled_at: i64::from(d0) }
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d42, d42, &scopes),
+			Some(i64::from(d0))
 		);
-
 		let d43 = d0 + 43 * day as u32;
 		assert_eq!(
-			evaluate_drain_decision(false, Some(i64::from(d0)), false, d43, d43, &scopes),
-			DrainDecision::Complete
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d43, d43, &scopes),
+			None
 		);
 
+		// One-cycle +50d forward jump retains prev_drain instead of expiring prematurely.
+		let d50 = d0 + 50 * day as u32;
 		assert_eq!(
-			evaluate_drain_decision(false, Some(i64::from(d0)), true, d43, d43, &scopes),
-			DrainDecision::Draining { disabled_at: i64::from(d43) }
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), true, false, d50, d50, &scopes),
+			Some(i64::from(d0))
 		);
 
-		// Backward clock step keeps stamp_ts high-water mark so drain cannot expire early.
+		// Backward clock step while drain is active raises anchor to high-water mark stamp_ts.
 		assert_eq!(
-			evaluate_drain_decision(false, Some(i64::from(d0)), true, d0 - 86_400, d0 + 86_400, &scopes),
-			DrainDecision::Draining { disabled_at: i64::from(d0 + 86_400) }
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, true, d0 + day as u32, d50, &scopes),
+			Some(i64::from(d50))
 		);
 
-		// Larger finite scope overrides 2 * MAX_SNAPSHOT_SCOPE.
+		// Larger finite scope overrides 2 * MAX_SNAPSHOT_SCOPE (42d).
 		let wide_scopes = [day, 50 * day, u64::MAX];
 		assert_eq!(
-			evaluate_drain_decision(false, Some(i64::from(d0)), false, d43, d43, &wide_scopes),
-			DrainDecision::Draining { disabled_at: i64::from(d0) }
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d43, d43, &wide_scopes),
+			Some(i64::from(d0))
+		);
+		let d51 = d0 + 51 * day as u32;
+		assert_eq!(
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d51, d51, &wide_scopes),
+			None
 		);
 	}
 }

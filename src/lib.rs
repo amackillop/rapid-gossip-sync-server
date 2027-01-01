@@ -28,7 +28,9 @@ use tokio::sync::mpsc;
 use tokio_postgres::{Client, NoTls};
 
 use crate::config::SYMLINK_GRANULARITY_INTERVAL;
-use crate::lookup::{DeltaSet, PrunedSnapshotView};
+use crate::lookup::{
+	ChannelAnnouncementSource, DeltaSet, ManagedSnapshotView, NodeDeltaSet, NodeUpdateSource,
+};
 use crate::persistence::GossipPersister;
 use crate::pruning::PruningConfig;
 use crate::serialization::{MutatedNodeProperties, NodeSerializationStrategy, SerializationSet, UpdateSerialization};
@@ -293,30 +295,26 @@ async fn calculate_delta<L: Deref + Clone>(network_graph: &NetworkGraph<L>, last
 		.duration_since(std::time::UNIX_EPOCH)
 		.unwrap()
 		.as_secs();
-	calculate_delta_with_pruning(
+	calculate_delta_unpruned(
 		network_graph,
 		&client,
 		last_sync_timestamp,
 		snapshot_reference_timestamp,
 		current_timestamp,
-		None,
 		logger,
 	)
 	.await
 }
 
-pub(crate) async fn calculate_delta_with_pruning<L: Deref + Clone>(
+pub(crate) async fn calculate_delta_unpruned<L: Deref + Clone>(
 	network_graph: &NetworkGraph<L>,
 	client: &Client,
 	last_sync_timestamp: u32,
 	snapshot_reference_timestamp: Option<u64>,
 	current_timestamp: u64,
-	pruning_view: Option<&PrunedSnapshotView>,
 	logger: L,
 ) -> SerializationSet where L::Target: Logger {
-	if pruning_view.is_none() {
-		network_graph.remove_stale_channels_and_tracking_with_time(current_timestamp);
-	}
+	network_graph.remove_stale_channels_and_tracking_with_time(current_timestamp);
 
 	// set a flag if the chain hash is prepended
 	// chain hash only necessary if either channel announcements or non-incremental updates are present
@@ -325,50 +323,204 @@ pub(crate) async fn calculate_delta_with_pruning<L: Deref + Clone>(
 	let mut delta_set = DeltaSet::new();
 	lookup::fetch_channel_announcements(
 		&mut delta_set,
-		network_graph,
+		ChannelAnnouncementSource::LiveGraph(network_graph),
 		client,
 		last_sync_timestamp,
 		snapshot_reference_timestamp,
-		pruning_view,
 		logger.clone(),
 	)
 	.await;
 	log_info!(logger, "announcement channel count: {}", delta_set.len());
-	let reentered_scids: Vec<i64> = if last_sync_timestamp > 0 {
-		delta_set
-			.iter()
-			.filter(|(_, delta)| delta.forced_reentry)
-			.map(|(&scid, _)| scid as i64)
-			.collect()
-	} else {
-		Vec::new()
-	};
 	lookup::fetch_channel_updates(
 		&mut delta_set,
 		client,
 		last_sync_timestamp,
-		&reentered_scids,
+		&[],
 		logger.clone(),
 	)
 	.await;
 	log_info!(logger, "update-fetched channel count: {}", delta_set.len());
 	let node_delta_set = lookup::fetch_node_updates(
-		network_graph,
+		NodeUpdateSource::LiveGraph(network_graph),
 		client,
 		last_sync_timestamp,
 		snapshot_reference_timestamp,
-		pruning_view,
 		logger.clone(),
 	)
 	.await;
 	log_info!(logger, "update-fetched node count: {}", node_delta_set.len());
 	lookup::filter_delta_set(&mut delta_set, logger.clone());
 	log_info!(logger, "update-filtered channel count: {}", delta_set.len());
-	let clamp_reference_timestamp =
-		pruning_view.map(|_| snapshot_reference_timestamp.unwrap_or(current_timestamp) as u32);
 	serialization::serialize_delta_set_at(
 		delta_set,
 		node_delta_set,
+		last_sync_timestamp,
+		current_timestamp as u32,
+		None,
+	)
+}
+
+pub(crate) async fn calculate_managed_deltas<L: Deref + Clone, F>(
+	client: &Client,
+	last_sync_timestamp: u32,
+	snapshot_reference_timestamp: Option<u64>,
+	current_timestamp: u64,
+	view: &ManagedSnapshotView,
+	logger: L,
+	on_pruned: F,
+) -> SerializationSet
+where
+	L::Target: Logger,
+	F: FnOnce(SerializationSet),
+{
+	let clamp_reference_timestamp =
+		Some(snapshot_reference_timestamp.unwrap_or(current_timestamp) as u32);
+	let legacy_v2_drain_active_for_scope = last_sync_timestamp > 0
+		&& view
+			.legacy_v2_drain_at
+			.map_or(false, |d| i64::from(last_sync_timestamp) <= d);
+
+	let mut base_delta_set = DeltaSet::new();
+	lookup::fetch_channel_announcements::<L>(
+		&mut base_delta_set,
+		ChannelAnnouncementSource::Managed {
+			channel_ids: &view.candidate_channels,
+			channel_enabled_flags: &view.channel_enabled_flags,
+		},
+		client,
+		last_sync_timestamp,
+		snapshot_reference_timestamp,
+		logger.clone(),
+	)
+	.await;
+	log_info!(logger, "announcement channel count: {}", base_delta_set.len());
+
+	let union_reentered_scids: Vec<i64> = if last_sync_timestamp == 0 {
+		Vec::new()
+	} else if legacy_v2_drain_active_for_scope {
+		base_delta_set
+			.iter()
+			.filter(|(_, delta)| delta.announcement.is_some())
+			.map(|(&scid, _)| scid as i64)
+			.collect()
+	} else if let Some(pruned) = view.pruned.as_ref() {
+		base_delta_set
+			.iter()
+			.filter(|(&scid, delta)| {
+				delta.announcement.is_some()
+					&& pruned
+						.channel_entered_at
+						.get(&scid)
+						.copied()
+						.map_or(false, |ts| ts >= last_sync_timestamp)
+			})
+			.map(|(&scid, _)| scid as i64)
+			.collect()
+	} else {
+		Vec::new()
+	};
+
+	lookup::fetch_channel_updates(
+		&mut base_delta_set,
+		client,
+		last_sync_timestamp,
+		&union_reentered_scids,
+		logger.clone(),
+	)
+	.await;
+	log_info!(logger, "update-fetched channel count: {}", base_delta_set.len());
+
+	let mut base_node_delta_set = lookup::fetch_node_updates::<L>(
+		NodeUpdateSource::Captured(&view.captured_node_details),
+		client,
+		last_sync_timestamp,
+		snapshot_reference_timestamp,
+		logger.clone(),
+	)
+	.await;
+	log_info!(logger, "update-fetched node count: {}", base_node_delta_set.len());
+
+	// Clone only the selected subset, emit and drop pruned buffers before building unpruned output.
+	if let Some(pruned_view) = view.pruned.as_ref() {
+		let mut pruned_delta_set: DeltaSet = base_delta_set
+			.iter()
+			.filter(|(&scid, _)| pruned_view.selected_channels.contains(&scid))
+			.map(|(&scid, delta)| {
+				let mut cloned = delta.clone();
+				if last_sync_timestamp > 0
+					&& cloned.announcement.is_some()
+					&& pruned_view
+						.channel_entered_at
+						.get(&scid)
+						.copied()
+						.map_or(false, |ts| ts >= last_sync_timestamp)
+				{
+					cloned.forced_reentry = true;
+				}
+				(scid, cloned)
+			})
+			.collect();
+
+		let pruned_node_delta_set: NodeDeltaSet = base_node_delta_set
+			.iter()
+			.filter(|(node_id, _)| pruned_view.selected_nodes.contains(*node_id))
+			.map(|(&node_id, node_delta)| {
+				let mut cloned = node_delta.clone();
+				if cloned.latest_details.is_some() {
+					if last_sync_timestamp == 0 {
+						cloned.strategy = Some(NodeSerializationStrategy::Full);
+					} else if pruned_view
+						.node_details_entered_at
+						.get(&node_id)
+						.copied()
+						.flatten()
+						.map_or(false, |ts| ts >= last_sync_timestamp)
+					{
+						cloned.strategy = Some(NodeSerializationStrategy::Full);
+						cloned.forced_reentry = true;
+					}
+				}
+				(node_id, cloned)
+			})
+			.collect();
+
+		lookup::filter_delta_set(&mut pruned_delta_set, logger.clone());
+		log_info!(logger, "update-filtered pruned channel count: {}", pruned_delta_set.len());
+		let pruned_set = serialization::serialize_delta_set_at(
+			pruned_delta_set,
+			pruned_node_delta_set,
+			last_sync_timestamp,
+			current_timestamp as u32,
+			clamp_reference_timestamp,
+		);
+		on_pruned(pruned_set);
+	}
+
+	if legacy_v2_drain_active_for_scope {
+		for delta in base_delta_set.values_mut() {
+			if delta.announcement.is_some() {
+				delta.forced_reentry = true;
+			}
+		}
+		for (node_id, node_delta) in base_node_delta_set.iter_mut() {
+			if view.candidate_nodes.contains(node_id) && node_delta.latest_details.is_some() {
+				node_delta.strategy = Some(NodeSerializationStrategy::Full);
+				node_delta.forced_reentry = true;
+			}
+		}
+	} else if last_sync_timestamp == 0 {
+		for (node_id, node_delta) in base_node_delta_set.iter_mut() {
+			if view.candidate_nodes.contains(node_id) && node_delta.latest_details.is_some() {
+				node_delta.strategy = Some(NodeSerializationStrategy::Full);
+			}
+		}
+	}
+
+	lookup::filter_delta_set(&mut base_delta_set, logger.clone());
+	log_info!(logger, "update-filtered channel count: {}", base_delta_set.len());
+	serialization::serialize_delta_set_at(
+		base_delta_set,
+		base_node_delta_set,
 		last_sync_timestamp,
 		current_timestamp as u32,
 		clamp_reference_timestamp,

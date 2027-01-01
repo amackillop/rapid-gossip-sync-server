@@ -13,11 +13,11 @@ use tokio_postgres::Client;
 
 use crate::config;
 use crate::config::cache_path;
-use crate::lookup::{NodeDetails, PrunedSnapshotView};
+use crate::lookup::{ManagedSnapshotView, NodeDetails, PrunedSubsetView};
 use crate::pruning::{select_pruned_graph, CandidateChannel, PreviousPrunedState, PruningConfig};
 use crate::pruning_store::{
-	self, ChurnEventRow, ChurnWindowTotals, DrainDecision, PruningMetaRow, SnapshotBranch,
-	SnapshotStats, PRUNING_STATE_VERSION,
+	self, ChurnEventRow, ChurnWindowTotals, PruningMetaRow, SnapshotBranch, SnapshotStats,
+	PRUNING_STATE_VERSION,
 };
 
 pub(crate) fn recover_interrupted_swap<L: Deref>(cache_path: &str, logger: &L)
@@ -259,18 +259,26 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		// channel updates
 
 		// Remove pending and leftover old roots once before creating suffix subdirs.
+		// Delete symlinks_pending before snapshots_pending so a crash here cannot trigger roll-forward.
 		for dir in [
-			&pending_snapshot_directory,
 			&pending_symlink_directory,
+			&pending_snapshot_directory,
 			&old_snapshot_directory,
 			&old_symlink_directory,
 		] {
 			if Path::new(dir).exists() {
-				fs::remove_dir_all(dir).expect("Failed to remove staging snapshot directory.");
+				fs::remove_dir_all(dir).unwrap_or_else(|err| {
+					panic!("Failed to remove staging snapshot directory {}: {}", dir, err)
+				});
 			}
 		}
-		let suffixes = [("", ""), ("/v2", "../")];
-		for (suffix, _) in suffixes {
+		let dual_endpoints = self.pruning_config.is_active();
+		let suffixes: &[(&str, &str)] = if dual_endpoints {
+			&[("", ""), ("/v2", "../"), ("/v2/pruned", "../../")]
+		} else {
+			&[("", ""), ("/v2", "../")]
+		};
+		for &(suffix, _) in suffixes {
 			let versioned_snapshot_directory = format!("{}{}", pending_snapshot_directory, suffix);
 			let versioned_symlink_directory = format!("{}{}", pending_symlink_directory, suffix);
 
@@ -287,13 +295,12 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		match branch {
 			SnapshotBranch::Unpruned { max_published_reference } => {
 				let (snapshot_filenames_by_scope, full_counts) = self
-					.write_scoped_snapshots(
+					.write_unpruned_scoped_snapshots(
 						&client,
 						&pending_snapshot_directory,
 						&snapshot_sync_timestamps,
 						reference_timestamp,
 						now_secs,
-						None,
 					)
 					.await;
 
@@ -301,7 +308,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					&pending_snapshot_directory,
 					&pending_symlink_directory,
 					relative_symlink_to_snapshot_path,
-					&suffixes,
+					suffixes,
 					reference_timestamp,
 					granularity_interval,
 					snapshot_scopes,
@@ -346,50 +353,28 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				forward_gap,
 				backward_step,
 				force_restamp_all,
+				upgraded_from_single_endpoint,
+				existing_legacy_v2_drain,
 			} => {
-				if meta.is_some() && !db_matches_published {
-					log_warn!(
-						self.logger,
-						"Published snapshot metadata does not match rgs_pruning_meta at {}; forcing full re-entry restamp",
-						reference_timestamp
-					);
-				}
-				if forward_gap {
-					log_warn!(
-						self.logger,
-						"Forward reference timestamp gap exceeded {}s at {}; forcing full re-entry restamp",
-						snapshot_interval,
-						reference_timestamp
-					);
-				}
-				if backward_step {
-					log_warn!(
-						self.logger,
-						"Reference timestamp stepped backward to {} (high-water mark {}); forcing full re-entry restamp",
-						reference_timestamp,
-						next_max_published_reference
-					);
-				}
-
 				pruning_store::ensure_pruning_tables(&client).await;
-				let drain_decision = pruning_store::evaluate_drain_decision(
-					self.pruning_config.is_active(),
-					meta.as_ref().and_then(|m| m.disabled_at),
-					force_restamp_all,
+				let next_legacy_v2_drain_at = pruning_store::evaluate_legacy_v2_drain(
+					upgraded_from_single_endpoint,
+					existing_legacy_v2_drain,
+					forward_gap,
+					backward_step,
 					reference_timestamp_u32,
 					stamp_ts,
 					snapshot_scopes,
 				);
 
-				if drain_decision == DrainDecision::Complete {
+				if !dual_endpoints && next_legacy_v2_drain_at.is_none() {
 					let (snapshot_filenames_by_scope, full_counts) = self
-						.write_scoped_snapshots(
+						.write_unpruned_scoped_snapshots(
 							&client,
 							&pending_snapshot_directory,
 							&snapshot_sync_timestamps,
 							reference_timestamp,
 							now_secs,
-							None,
 						)
 						.await;
 
@@ -397,7 +382,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						&pending_snapshot_directory,
 						&pending_symlink_directory,
 						relative_symlink_to_snapshot_path,
-						&suffixes,
+						suffixes,
 						reference_timestamp,
 						granularity_interval,
 						snapshot_scopes,
@@ -438,17 +423,38 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					};
 				}
 
-				let is_bootstrap = meta.is_none();
-				let prev = if is_bootstrap {
-					PreviousPrunedState::default()
-				} else {
-					pruning_store::load_previous_pruned_state(&client).await
-				};
-				let prior_churn_7d = if is_bootstrap {
-					ChurnWindowTotals::default()
-				} else {
-					pruning_store::load_churn_window_totals(&client, reference_timestamp_u32).await
-				};
+				if upgraded_from_single_endpoint {
+					log_info!(
+						self.logger,
+						"Upgraded from single-endpoint pruning state; draining legacy /v2 deltas anchored at {}",
+						next_legacy_v2_drain_at.unwrap()
+					);
+				}
+				if dual_endpoints {
+					if meta.is_some() && !db_matches_published {
+						log_warn!(
+							self.logger,
+							"Published snapshot metadata does not match rgs_pruning_meta at {}; forcing full re-entry restamp",
+							reference_timestamp
+						);
+					}
+					if forward_gap {
+						log_warn!(
+							self.logger,
+							"Forward reference timestamp gap exceeded {}s at {}; forcing full re-entry restamp",
+							snapshot_interval,
+							reference_timestamp
+						);
+					}
+					if backward_step {
+						log_warn!(
+							self.logger,
+							"Reference timestamp stepped backward to {} (high-water mark {}); forcing full re-entry restamp",
+							reference_timestamp,
+							next_max_published_reference
+						);
+					}
+				}
 
 				self.network_graph.remove_stale_channels_and_tracking_with_time(now_secs);
 				let (graph_channels, captured_node_details) = self.capture_graph_snapshot();
@@ -457,9 +463,14 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					pruning_store::load_db_candidate_capacities(&client, &graph_scids).await;
 
 				let mut candidates = Vec::with_capacity(db_capacities.len());
+				let mut candidate_channels = Vec::with_capacity(db_capacities.len());
+				let mut candidate_nodes = HashSet::with_capacity(db_capacities.len());
 				let mut enabled_by_scid = HashMap::with_capacity(db_capacities.len());
 				for ch in graph_channels {
 					if let Some(&capacity_sats) = db_capacities.get(&ch.scid) {
+						candidate_channels.push(ch.scid);
+						candidate_nodes.insert(ch.node_one);
+						candidate_nodes.insert(ch.node_two);
 						enabled_by_scid.insert(ch.scid, (ch.dir0_enabled, ch.dir1_enabled));
 						candidates.push(CandidateChannel {
 							scid: ch.scid,
@@ -472,187 +483,296 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					}
 				}
 
-				let nodes_with_details: HashSet<NodeId> =
-					captured_node_details.keys().copied().collect();
-				let unbounded_config = PruningConfig {
-					pinned_nodes: self.pruning_config.pinned_nodes.clone(),
-					..PruningConfig::unbounded()
-				};
-				let (pruning_enabled, drain_active, next_disabled_at) = match drain_decision {
-					DrainDecision::PruningActive => (true, false, None),
-					DrainDecision::Draining { disabled_at } => (false, true, Some(disabled_at)),
-					DrainDecision::Complete => unreachable!(),
-				};
-				let effective_config = if pruning_enabled {
-					&self.pruning_config
-				} else {
-					&unbounded_config
-				};
+				let drain_active = next_legacy_v2_drain_at.is_some();
+				if dual_endpoints {
+					let is_pruning_bootstrap = meta.as_ref().map_or(true, |m| !m.pruning_active);
+					let prev = if is_pruning_bootstrap {
+						PreviousPrunedState::default()
+					} else {
+						pruning_store::load_previous_pruned_state(&client).await
+					};
+					let prior_churn_7d = if is_pruning_bootstrap {
+						ChurnWindowTotals::default()
+					} else {
+						pruning_store::load_churn_window_totals(&client, reference_timestamp_u32).await
+					};
+					let nodes_with_details: HashSet<NodeId> =
+						captured_node_details.keys().copied().collect();
 
-				let selection = select_pruned_graph(
-					&candidates,
-					&nodes_with_details,
-					effective_config,
-					&prev,
-					reference_timestamp_u32,
-					stamp_ts,
-					force_restamp_all,
-				);
+					let selection = select_pruned_graph(
+						&candidates,
+						&nodes_with_details,
+						&self.pruning_config,
+						&prev,
+						reference_timestamp_u32,
+						stamp_ts,
+						force_restamp_all || is_pruning_bootstrap,
+					);
 
-				let selected_nodes_set: HashSet<NodeId> =
-					selection.selected_nodes.iter().copied().collect();
-				let channel_entered_at: HashMap<u64, u32> = selection
-					.next_state
-					.channels
-					.iter()
-					.map(|(&scid, st)| (scid, st.last_entered_at))
-					.collect();
-				let node_details_entered_at: HashMap<NodeId, Option<u32>> = selection
-					.next_state
-					.nodes
-					.iter()
-					.map(|(&node_id, st)| (node_id, st.details_entered_at))
-					.collect();
-				let channel_enabled_flags: HashMap<u64, (bool, bool)> = selection
-					.selected_channels
-					.iter()
-					.filter_map(|&scid| enabled_by_scid.get(&scid).map(|&flags| (scid, flags)))
-					.collect();
-				let pruned_view = PrunedSnapshotView {
-					selected_channels: selection.selected_channels.clone(),
-					selected_nodes: selected_nodes_set,
-					channel_entered_at,
-					node_details_entered_at,
-					channel_enabled_flags,
-					captured_node_details,
-				};
+					let selected_channels_set: HashSet<u64> =
+						selection.selected_channels.iter().copied().collect();
+					let selected_nodes_set: HashSet<NodeId> =
+						selection.selected_nodes.iter().copied().collect();
+					let channel_entered_at: HashMap<u64, u32> = selection
+						.next_state
+						.channels
+						.iter()
+						.map(|(&scid, st)| (scid, st.last_entered_at))
+						.collect();
+					let node_details_entered_at: HashMap<NodeId, Option<u32>> = selection
+						.next_state
+						.nodes
+						.iter()
+						.map(|(&node_id, st)| (node_id, st.details_entered_at))
+						.collect();
+					let managed_view = ManagedSnapshotView {
+						candidate_channels,
+						candidate_nodes,
+						channel_enabled_flags: enabled_by_scid,
+						captured_node_details,
+						pruned: Some(PrunedSubsetView {
+							selected_channels: selected_channels_set,
+							selected_nodes: selected_nodes_set,
+							channel_entered_at,
+							node_details_entered_at,
+						}),
+						legacy_v2_drain_at: next_legacy_v2_drain_at,
+					};
 
-				let (snapshot_filenames_by_scope, _) = self
-					.write_scoped_snapshots(
-						&client,
+					let snapshot_filenames_by_scope = self
+						.write_managed_scoped_snapshots(
+							&client,
+							&pending_snapshot_directory,
+							&snapshot_sync_timestamps,
+							reference_timestamp,
+							now_secs,
+							&managed_view,
+						)
+						.await;
+
+					self.write_dummy_and_symlinks(
 						&pending_snapshot_directory,
-						&snapshot_sync_timestamps,
+						&pending_symlink_directory,
+						relative_symlink_to_snapshot_path,
+						suffixes,
 						reference_timestamp,
-						now_secs,
-						Some(&pruned_view),
-					)
-					.await;
+						granularity_interval,
+						snapshot_scopes,
+						max_symlink_count,
+						&snapshot_filenames_by_scope,
+					);
 
-				self.write_dummy_and_symlinks(
-					&pending_snapshot_directory,
-					&pending_symlink_directory,
-					relative_symlink_to_snapshot_path,
-					&suffixes,
-					reference_timestamp,
-					granularity_interval,
-					snapshot_scopes,
-					max_symlink_count,
-					&snapshot_filenames_by_scope,
-				);
+					let (entered_channels, evicted_channels, entered_nodes, evicted_nodes) =
+						if is_pruning_bootstrap {
+							(0, 0, 0, 0)
+						} else {
+							(
+								selection.entered_channels,
+								selection.evicted_channels,
+								selection.entered_nodes,
+								selection.evicted_nodes,
+							)
+						};
+					let entered_channels_7d =
+						prior_churn_7d.entered_channels.saturating_add(entered_channels as u64);
+					let evicted_channels_7d =
+						prior_churn_7d.evicted_channels.saturating_add(evicted_channels as u64);
+					let entered_nodes_7d =
+						prior_churn_7d.entered_nodes.saturating_add(entered_nodes as u64);
+					let evicted_nodes_7d =
+						prior_churn_7d.evicted_nodes.saturating_add(evicted_nodes as u64);
 
-				let (entered_channels, evicted_channels, entered_nodes, evicted_nodes) = if is_bootstrap {
-					(0, 0, 0, 0)
-				} else {
-					(
-						selection.entered_channels,
-						selection.evicted_channels,
-						selection.entered_nodes,
-						selection.evicted_nodes,
-					)
-				};
-				let entered_channels_7d =
-					prior_churn_7d.entered_channels.saturating_add(entered_channels as u64);
-				let evicted_channels_7d =
-					prior_churn_7d.evicted_channels.saturating_add(evicted_channels as u64);
-				let entered_nodes_7d =
-					prior_churn_7d.entered_nodes.saturating_add(entered_nodes as u64);
-				let evicted_nodes_7d =
-					prior_churn_7d.evicted_nodes.saturating_add(evicted_nodes as u64);
-
-				let update_time = fixed_update_time
-					.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
-				let stats = SnapshotStats {
-					reference_timestamp: reference_timestamp as i64,
-					max_published_reference: next_max_published_reference,
-					update_time: update_time as i64,
-					publish_nonce,
-					pruning_enabled,
-					drain_active,
-					candidate_channels: selection.candidate_channels,
-					kept_channels: selection.selected_channels.len(),
-					max_channels: effective_config.max_channels,
-					candidate_nodes: selection.candidate_nodes,
-					kept_nodes: selection.selected_nodes.len(),
-					max_nodes: effective_config.max_nodes,
-					pinned_nodes_count: self.pruning_config.pinned_nodes.len(),
-					pinned_channels: selection.pinned_channels_kept,
-					entered_channels,
-					evicted_channels,
-					entered_nodes,
-					evicted_nodes,
-					entered_channels_7d,
-					evicted_channels_7d,
-					entered_nodes_7d,
-					evicted_nodes_7d,
-				};
-				Self::write_pending_metadata(&pending_symlink_directory, update_time, &stats);
-
-				let next_meta = PruningMetaRow {
-					state_version: PRUNING_STATE_VERSION,
-					pruning_active: pruning_enabled,
-					last_reference_timestamp: reference_timestamp as i64,
-					max_published_reference: next_max_published_reference,
-					last_publish_nonce: publish_nonce,
-					last_update_time: update_time as i64,
-					disabled_at: next_disabled_at,
-				};
-				let event = if is_bootstrap {
-					None
-				} else {
-					Some(ChurnEventRow {
+					let update_time = fixed_update_time.unwrap_or_else(|| {
+						SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+					});
+					let stats = SnapshotStats {
 						reference_timestamp: reference_timestamp as i64,
+						max_published_reference: next_max_published_reference,
+						update_time: update_time as i64,
+						publish_nonce,
+						pruning_enabled: true,
+						drain_active,
+						dual_endpoints: true,
+						legacy_v2_drain_at: next_legacy_v2_drain_at,
+						from_legacy_v1_stats: false,
+						candidate_channels: selection.candidate_channels,
+						kept_channels: selection.selected_channels.len(),
+						max_channels: self.pruning_config.max_channels,
+						candidate_nodes: selection.candidate_nodes,
+						kept_nodes: selection.selected_nodes.len(),
+						max_nodes: self.pruning_config.max_nodes,
+						pinned_nodes_count: self.pruning_config.pinned_nodes.len(),
+						pinned_channels: selection.pinned_channels_kept,
 						entered_channels,
 						evicted_channels,
 						entered_nodes,
 						evicted_nodes,
-					})
-				};
-				pruning_store::commit_pruning_state(
-					&mut client,
-					&prev,
-					&selection.next_state,
-					&next_meta,
-					is_bootstrap,
-					event,
-				)
-				.await;
+						entered_channels_7d,
+						evicted_channels_7d,
+						entered_nodes_7d,
+						evicted_nodes_7d,
+					};
+					Self::write_pending_metadata(&pending_symlink_directory, update_time, &stats);
 
-				Self::swap_pending_directories(
-					&pending_snapshot_directory,
-					&pending_symlink_directory,
-					&finalized_snapshot_directory,
-					&finalized_symlink_directory,
-					&old_snapshot_directory,
-					&old_symlink_directory,
-				);
-				self.log_snapshot_summary(&stats);
-				if pruning_enabled {
+					let next_meta = PruningMetaRow {
+						state_version: PRUNING_STATE_VERSION,
+						pruning_active: true,
+						last_reference_timestamp: reference_timestamp as i64,
+						max_published_reference: next_max_published_reference,
+						last_publish_nonce: publish_nonce,
+						last_update_time: update_time as i64,
+						legacy_v2_drain_at: next_legacy_v2_drain_at,
+					};
+					let event = if is_pruning_bootstrap {
+						None
+					} else {
+						Some(ChurnEventRow {
+							reference_timestamp: reference_timestamp as i64,
+							entered_channels,
+							evicted_channels,
+							entered_nodes,
+							evicted_nodes,
+						})
+					};
+					pruning_store::commit_pruning_state(
+						&mut client,
+						&prev,
+						&selection.next_state,
+						&next_meta,
+						is_pruning_bootstrap,
+						event,
+					)
+					.await;
+
+					Self::swap_pending_directories(
+						&pending_snapshot_directory,
+						&pending_symlink_directory,
+						&finalized_snapshot_directory,
+						&finalized_symlink_directory,
+						&old_snapshot_directory,
+						&old_symlink_directory,
+					);
+					self.log_snapshot_summary(&stats);
 					self.log_pruning_warnings(
 						&stats,
 						selection.unmatched_pinned_nodes,
 						selection.pinned_channels_candidate,
 						selection.pinned_channels_induced,
 					);
-				}
 
-				SnapshotCycleReport {
-					reference_timestamp: reference_timestamp_u32,
-					max_published_reference: next_max_published_reference,
-					force_restamp_all,
-					db_matches_published,
-					forward_gap,
-					backward_step,
-					stats,
+					SnapshotCycleReport {
+						reference_timestamp: reference_timestamp_u32,
+						max_published_reference: next_max_published_reference,
+						force_restamp_all,
+						db_matches_published,
+						forward_gap,
+						backward_step,
+						stats,
+					}
+				} else {
+					let candidate_channel_count = candidates.len();
+					let candidate_node_count = candidate_nodes.len();
+					let pinned_channels = candidates
+						.iter()
+						.filter(|c| {
+							self.pruning_config.pinned_nodes.contains(&c.node_one)
+								|| self.pruning_config.pinned_nodes.contains(&c.node_two)
+						})
+						.count();
+					let managed_view = ManagedSnapshotView {
+						candidate_channels,
+						candidate_nodes,
+						channel_enabled_flags: enabled_by_scid,
+						captured_node_details,
+						pruned: None,
+						legacy_v2_drain_at: next_legacy_v2_drain_at,
+					};
+
+					let snapshot_filenames_by_scope = self
+						.write_managed_scoped_snapshots(
+							&client,
+							&pending_snapshot_directory,
+							&snapshot_sync_timestamps,
+							reference_timestamp,
+							now_secs,
+							&managed_view,
+						)
+						.await;
+
+					self.write_dummy_and_symlinks(
+						&pending_snapshot_directory,
+						&pending_symlink_directory,
+						relative_symlink_to_snapshot_path,
+						suffixes,
+						reference_timestamp,
+						granularity_interval,
+						snapshot_scopes,
+						max_symlink_count,
+						&snapshot_filenames_by_scope,
+					);
+
+					let update_time = fixed_update_time.unwrap_or_else(|| {
+						SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+					});
+					let stats = SnapshotStats {
+						reference_timestamp: reference_timestamp as i64,
+						max_published_reference: next_max_published_reference,
+						update_time: update_time as i64,
+						publish_nonce,
+						pruning_enabled: false,
+						drain_active: true,
+						dual_endpoints: false,
+						legacy_v2_drain_at: next_legacy_v2_drain_at,
+						from_legacy_v1_stats: false,
+						candidate_channels: candidate_channel_count,
+						kept_channels: candidate_channel_count,
+						max_channels: None,
+						candidate_nodes: candidate_node_count,
+						kept_nodes: candidate_node_count,
+						max_nodes: None,
+						pinned_nodes_count: self.pruning_config.pinned_nodes.len(),
+						pinned_channels,
+						entered_channels: 0,
+						evicted_channels: 0,
+						entered_nodes: 0,
+						evicted_nodes: 0,
+						entered_channels_7d: 0,
+						evicted_channels_7d: 0,
+						entered_nodes_7d: 0,
+						evicted_nodes_7d: 0,
+					};
+					Self::write_pending_metadata(&pending_symlink_directory, update_time, &stats);
+
+					let next_meta = PruningMetaRow {
+						state_version: PRUNING_STATE_VERSION,
+						pruning_active: false,
+						last_reference_timestamp: reference_timestamp as i64,
+						max_published_reference: next_max_published_reference,
+						last_publish_nonce: publish_nonce,
+						last_update_time: update_time as i64,
+						legacy_v2_drain_at: next_legacy_v2_drain_at,
+					};
+					pruning_store::commit_legacy_drain_meta(&mut client, &next_meta).await;
+
+					Self::swap_pending_directories(
+						&pending_snapshot_directory,
+						&pending_symlink_directory,
+						&finalized_snapshot_directory,
+						&finalized_symlink_directory,
+						&old_snapshot_directory,
+						&old_symlink_directory,
+					);
+					self.log_snapshot_summary(&stats);
+
+					SnapshotCycleReport {
+						reference_timestamp: reference_timestamp_u32,
+						max_published_reference: next_max_published_reference,
+						force_restamp_all,
+						db_matches_published,
+						forward_gap,
+						backward_step,
+						stats,
+					}
 				}
 			}
 		}
@@ -673,6 +793,9 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			publish_nonce,
 			pruning_enabled: false,
 			drain_active: false,
+			dual_endpoints: false,
+			legacy_v2_drain_at: None,
+			from_legacy_v1_stats: false,
 			candidate_channels: full_counts.channels,
 			kept_channels: full_counts.channels,
 			max_channels: None,
@@ -783,28 +906,25 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		}
 	}
 
-	async fn write_scoped_snapshots(
+	async fn write_unpruned_scoped_snapshots(
 		&self,
 		client: &Client,
 		pending_snapshot_directory: &str,
 		snapshot_sync_timestamps: &[(u64, u64)],
 		reference_timestamp: u64,
 		now_secs: u64,
-		pruning_view: Option<&PrunedSnapshotView>,
 	) -> (HashMap<u64, String>, FullSnapshotCounts) {
 		let mut snapshot_filenames_by_scope = HashMap::with_capacity(snapshot_sync_timestamps.len());
 		let mut full_counts = FullSnapshotCounts::default();
 
 		for &(current_scope, current_last_sync_timestamp) in snapshot_sync_timestamps {
 			log_info!(self.logger, "Calculating {}-second snapshot", current_scope);
-			// calculate the snapshot
-			let delta = super::calculate_delta_with_pruning(
+			let delta = super::calculate_delta_unpruned(
 				&*self.network_graph,
 				client,
 				current_last_sync_timestamp as u32,
 				Some(reference_timestamp),
 				now_secs,
-				pruning_view,
 				self.logger.clone(),
 			)
 			.await;
@@ -825,7 +945,6 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			let snapshot_v1 = super::serialize_delta(&delta, 1, self.logger.clone());
 			let snapshot_v2 = super::serialize_delta(&delta, 2, self.logger.clone());
 
-			// persist the snapshot and update the symlink
 			let snapshot_filename = format!(
 				"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip",
 				reference_timestamp, current_scope, current_last_sync_timestamp
@@ -849,6 +968,75 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		}
 
 		(snapshot_filenames_by_scope, full_counts)
+	}
+
+	async fn write_managed_scoped_snapshots(
+		&self,
+		client: &Client,
+		pending_snapshot_directory: &str,
+		snapshot_sync_timestamps: &[(u64, u64)],
+		reference_timestamp: u64,
+		now_secs: u64,
+		managed_view: &ManagedSnapshotView,
+	) -> HashMap<u64, String> {
+		let mut snapshot_filenames_by_scope = HashMap::with_capacity(snapshot_sync_timestamps.len());
+
+		for &(current_scope, current_last_sync_timestamp) in snapshot_sync_timestamps {
+			log_info!(self.logger, "Calculating {}-second snapshot", current_scope);
+			let snapshot_filename = format!(
+				"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip",
+				reference_timestamp, current_scope, current_last_sync_timestamp
+			);
+			let logger_for_pruned = self.logger.clone();
+			let unpruned_delta = super::calculate_managed_deltas(
+				client,
+				current_last_sync_timestamp as u32,
+				Some(reference_timestamp),
+				now_secs,
+				managed_view,
+				self.logger.clone(),
+				|pruned_delta| {
+					let pruned_v2 =
+						super::serialize_delta(&pruned_delta, 2, logger_for_pruned.clone());
+					let snapshot_path_v2_pruned =
+						format!("{}/v2/pruned/{}", pending_snapshot_directory, snapshot_filename);
+					log_info!(
+						logger_for_pruned,
+						"Persisting {}-second pruned snapshot: {} ({} messages, {} announcements, {} updates ({} full, {} incremental))",
+						current_scope,
+						snapshot_filename,
+						pruned_v2.message_count,
+						pruned_v2.channel_announcement_count,
+						pruned_v2.update_count,
+						pruned_v2.update_count_full,
+						pruned_v2.update_count_incremental
+					);
+					fs::write(&snapshot_path_v2_pruned, pruned_v2.data).unwrap();
+				},
+			)
+			.await;
+
+			let snapshot_v1 = super::serialize_delta(&unpruned_delta, 1, self.logger.clone());
+			let snapshot_v2 = super::serialize_delta(&unpruned_delta, 2, self.logger.clone());
+			let snapshot_path_v1 = format!("{}/{}", pending_snapshot_directory, snapshot_filename);
+			let snapshot_path_v2 = format!("{}/v2/{}", pending_snapshot_directory, snapshot_filename);
+			log_info!(
+				self.logger,
+				"Persisting {}-second snapshot: {} ({} messages, {} announcements, {} updates ({} full, {} incremental))",
+				current_scope,
+				snapshot_filename,
+				snapshot_v1.message_count,
+				snapshot_v1.channel_announcement_count,
+				snapshot_v1.update_count,
+				snapshot_v1.update_count_full,
+				snapshot_v1.update_count_incremental
+			);
+			fs::write(&snapshot_path_v1, snapshot_v1.data).unwrap();
+			fs::write(&snapshot_path_v2, snapshot_v2.data).unwrap();
+			snapshot_filenames_by_scope.insert(current_scope, snapshot_filename);
+		}
+
+		snapshot_filenames_by_scope
 	}
 
 	fn capture_graph_snapshot(&self) -> (Vec<GraphChannelSnapshot>, HashMap<NodeId, NodeDetails>) {
@@ -900,22 +1088,25 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		snapshot_filenames_by_scope: &HashMap<u64, String>,
 	) {
 		{
-			// create dummy symlink
+			// create dummy snapshots and symlinks for every active suffix
 			let dummy_filename = "empty_delta.lngossip";
 			let dummy_snapshot_v1 = super::serialize_empty_blob(reference_timestamp, 1);
 			let dummy_snapshot_v2 = super::serialize_empty_blob(reference_timestamp, 2);
-			let dummy_snapshot_path_v1 = format!("{}/{}", pending_snapshot_directory, dummy_filename);
-			let dummy_snapshot_path_v2 = format!("{}/v2/{}", pending_snapshot_directory, dummy_filename);
-			fs::write(&dummy_snapshot_path_v1, dummy_snapshot_v1).unwrap();
-			fs::write(&dummy_snapshot_path_v2, dummy_snapshot_v2).unwrap();
 
 			// The timestamp written into every snapshot header must exist for
-			// both protocol versions. Real deltas already do this in the loop
-			// below. This symlink used to be v1-only, so a v2 client that
-			// stored `reference_timestamp` got HTTP 404.
+			// every published variant so immediate post-sync polls return 200.
 			for &(suffix, path_to_root) in suffixes {
-				let dummy_symlink_path = format!("{}{}/{}.bin", pending_symlink_directory, suffix, reference_timestamp);
-				let relative_dummy_snapshot_path = format!("{}{}{}/{}", path_to_root, relative_symlink_to_snapshot_path, suffix, dummy_filename);
+				let dummy_snapshot_path =
+					format!("{}{}/{}", pending_snapshot_directory, suffix, dummy_filename);
+				let bytes = if suffix.is_empty() { &dummy_snapshot_v1 } else { &dummy_snapshot_v2 };
+				fs::write(&dummy_snapshot_path, bytes).unwrap();
+
+				let dummy_symlink_path =
+					format!("{}{}/{}.bin", pending_symlink_directory, suffix, reference_timestamp);
+				let relative_dummy_snapshot_path = format!(
+					"{}{}{}/{}",
+					path_to_root, relative_symlink_to_snapshot_path, suffix, dummy_filename
+				);
 				log_info!(self.logger, "Symlinking dummy: {} -> {}", dummy_symlink_path, relative_dummy_snapshot_path);
 				symlink(&relative_dummy_snapshot_path, &dummy_symlink_path).unwrap();
 			}

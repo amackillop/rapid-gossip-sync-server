@@ -41,6 +41,7 @@ impl Default for DefaultUpdateValues {
 	}
 }
 
+#[derive(Clone)]
 pub(super) struct MutatedProperties {
 	pub(super) flags: bool,
 	pub(super) cltv_expiry_delta: bool,
@@ -99,11 +100,13 @@ impl UpdateSerialization {
 	}
 }
 
+#[derive(Clone)]
 pub(super) struct MutatedNodeProperties {
 	pub(super) addresses: bool,
 	pub(super) features: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum NodeSerializationStrategy {
 	/// Only serialize the aspects of the node ID that have been mutated. Skip if they haven't been
 	Mutated(MutatedNodeProperties),
