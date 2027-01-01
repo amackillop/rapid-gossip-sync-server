@@ -15,8 +15,8 @@ use crate::config::cache_path;
 use crate::lookup::{NodeDetails, PrunedSnapshotView};
 use crate::pruning::{select_pruned_graph, CandidateChannel, PreviousPrunedState, PruningConfig};
 use crate::pruning_store::{
-	self, ChurnEventRow, ChurnWindowTotals, PruningMetaRow, SnapshotBranch, SnapshotStats,
-	PRUNING_STATE_VERSION,
+	self, ChurnEventRow, ChurnWindowTotals, DrainDecision, PruningMetaRow, SnapshotBranch,
+	SnapshotStats, PRUNING_STATE_VERSION,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,7 @@ pub(crate) struct Snapshotter<L: Deref + Clone> where L::Target: Logger {
 }
 
 impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
+	#[cfg(test)]
 	pub fn new(network_graph: Arc<NetworkGraph<L>>, logger: L) -> Self {
 		Self::with_pruning(network_graph, logger, PruningConfig::unbounded())
 	}
@@ -251,30 +252,13 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 
 				let update_time = fixed_update_time
 					.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
-				let stats = SnapshotStats {
-					reference_timestamp: reference_timestamp as i64,
+				let stats = self.build_unpruned_stats(
+					reference_timestamp,
 					max_published_reference,
-					update_time: update_time as i64,
+					update_time,
 					publish_nonce,
-					pruning_enabled: false,
-					drain_active: false,
-					candidate_channels: full_counts.channels,
-					kept_channels: full_counts.channels,
-					max_channels: None,
-					candidate_nodes: full_counts.nodes,
-					kept_nodes: full_counts.nodes,
-					max_nodes: None,
-					pinned_nodes_count: self.pruning_config.pinned_nodes.len(),
-					pinned_channels: full_counts.pinned_channels,
-					entered_channels: 0,
-					evicted_channels: 0,
-					entered_nodes: 0,
-					evicted_nodes: 0,
-					entered_channels_7d: 0,
-					evicted_channels_7d: 0,
-					entered_nodes_7d: 0,
-					evicted_nodes_7d: 0,
-				};
+					full_counts,
+				);
 				Self::write_pending_metadata(&pending_symlink_directory, update_time, &stats);
 				Self::swap_pending_directories(
 					&pending_snapshot_directory,
@@ -282,6 +266,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					&finalized_snapshot_directory,
 					&finalized_symlink_directory,
 				);
+				self.log_snapshot_summary(&stats);
 
 				SnapshotCycleReport {
 					reference_timestamp: reference_timestamp_u32,
@@ -326,6 +311,70 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				}
 
 				pruning_store::ensure_pruning_tables(&client).await;
+				let drain_decision = pruning_store::evaluate_drain_decision(
+					self.pruning_config.is_active(),
+					meta.as_ref().and_then(|m| m.disabled_at),
+					force_restamp_all,
+					reference_timestamp_u32,
+					stamp_ts,
+					snapshot_scopes,
+				);
+
+				if drain_decision == DrainDecision::Complete {
+					let (snapshot_filenames_by_scope, full_counts) = self
+						.write_scoped_snapshots(
+							&client,
+							&pending_snapshot_directory,
+							&snapshot_sync_timestamps,
+							reference_timestamp,
+							now_secs,
+							None,
+						)
+						.await;
+
+					self.write_dummy_and_symlinks(
+						&pending_snapshot_directory,
+						&pending_symlink_directory,
+						relative_symlink_to_snapshot_path,
+						&suffixes,
+						reference_timestamp,
+						granularity_interval,
+						snapshot_scopes,
+						max_symlink_count,
+						&snapshot_filenames_by_scope,
+					);
+
+					let update_time = fixed_update_time.unwrap_or_else(|| {
+						SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+					});
+					let stats = self.build_unpruned_stats(
+						reference_timestamp,
+						next_max_published_reference,
+						update_time,
+						publish_nonce,
+						full_counts,
+					);
+					Self::write_pending_metadata(&pending_symlink_directory, update_time, &stats);
+					pruning_store::clear_pruning_state(&mut client).await;
+					Self::swap_pending_directories(
+						&pending_snapshot_directory,
+						&pending_symlink_directory,
+						&finalized_snapshot_directory,
+						&finalized_symlink_directory,
+					);
+					self.log_snapshot_summary(&stats);
+
+					return SnapshotCycleReport {
+						reference_timestamp: reference_timestamp_u32,
+						max_published_reference: next_max_published_reference,
+						force_restamp_all,
+						db_matches_published,
+						forward_gap,
+						backward_step,
+						stats,
+					};
+				}
+
 				let is_bootstrap = meta.is_none();
 				let prev = if is_bootstrap {
 					PreviousPrunedState::default()
@@ -362,9 +411,15 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 
 				let nodes_with_details: HashSet<NodeId> =
 					captured_node_details.keys().copied().collect();
-				let unbounded_config = PruningConfig::unbounded();
-				let pruning_enabled = self.pruning_config.is_active();
-				let drain_active = !pruning_enabled;
+				let unbounded_config = PruningConfig {
+					pinned_nodes: self.pruning_config.pinned_nodes.clone(),
+					..PruningConfig::unbounded()
+				};
+				let (pruning_enabled, drain_active, next_disabled_at) = match drain_decision {
+					DrainDecision::PruningActive => (true, false, None),
+					DrainDecision::Draining { disabled_at } => (false, true, Some(disabled_at)),
+					DrainDecision::Complete => unreachable!(),
+				};
 				let effective_config = if pruning_enabled {
 					&self.pruning_config
 				} else {
@@ -486,7 +541,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					max_published_reference: next_max_published_reference,
 					last_publish_nonce: publish_nonce,
 					last_update_time: update_time as i64,
-					disabled_at: None,
+					disabled_at: next_disabled_at,
 				};
 				let event = if is_bootstrap {
 					None
@@ -515,6 +570,14 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					&finalized_snapshot_directory,
 					&finalized_symlink_directory,
 				);
+				self.log_snapshot_summary(&stats);
+				if pruning_enabled {
+					self.log_pruning_warnings(
+						&stats,
+						selection.pinned_channels_candidate,
+						selection.pinned_channels_induced,
+					);
+				}
 
 				SnapshotCycleReport {
 					reference_timestamp: reference_timestamp_u32,
@@ -525,6 +588,117 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					backward_step,
 					stats,
 				}
+			}
+		}
+	}
+
+	fn build_unpruned_stats(
+		&self,
+		reference_timestamp: u64,
+		max_published_reference: i64,
+		update_time: u64,
+		publish_nonce: i64,
+		full_counts: FullSnapshotCounts,
+	) -> SnapshotStats {
+		SnapshotStats {
+			reference_timestamp: reference_timestamp as i64,
+			max_published_reference,
+			update_time: update_time as i64,
+			publish_nonce,
+			pruning_enabled: false,
+			drain_active: false,
+			candidate_channels: full_counts.channels,
+			kept_channels: full_counts.channels,
+			max_channels: None,
+			candidate_nodes: full_counts.nodes,
+			kept_nodes: full_counts.nodes,
+			max_nodes: None,
+			pinned_nodes_count: self.pruning_config.pinned_nodes.len(),
+			pinned_channels: full_counts.pinned_channels,
+			entered_channels: 0,
+			evicted_channels: 0,
+			entered_nodes: 0,
+			evicted_nodes: 0,
+			entered_channels_7d: 0,
+			evicted_channels_7d: 0,
+			entered_nodes_7d: 0,
+			evicted_nodes_7d: 0,
+		}
+	}
+
+	fn log_snapshot_summary(&self, stats: &SnapshotStats) {
+		let max_channels = stats
+			.max_channels
+			.map_or_else(|| "none".to_string(), |v| v.to_string());
+		let max_nodes = stats
+			.max_nodes
+			.map_or_else(|| "none".to_string(), |v| v.to_string());
+		log_info!(
+			self.logger,
+			"Snapshot summary at {}: pruning={} drain={} channels={}/{} (cap={}) nodes={}/{} (cap={}) pinned_nodes={} pinned_channels={} entered_channels={} (7d={}) evicted_channels={} (7d={}) entered_nodes={} (7d={}) evicted_nodes={} (7d={})",
+			stats.reference_timestamp,
+			stats.pruning_enabled,
+			stats.drain_active,
+			stats.kept_channels,
+			stats.candidate_channels,
+			max_channels,
+			stats.kept_nodes,
+			stats.candidate_nodes,
+			max_nodes,
+			stats.pinned_nodes_count,
+			stats.pinned_channels,
+			stats.entered_channels,
+			stats.entered_channels_7d,
+			stats.evicted_channels,
+			stats.evicted_channels_7d,
+			stats.entered_nodes,
+			stats.entered_nodes_7d,
+			stats.evicted_nodes,
+			stats.evicted_nodes_7d,
+		);
+	}
+
+	fn log_pruning_warnings(
+		&self,
+		stats: &SnapshotStats,
+		pinned_channels_candidate: usize,
+		pinned_channels_induced: usize,
+	) {
+		if self.pruning_config.pinned_nodes.is_empty()
+			&& stats.kept_channels < stats.candidate_channels
+		{
+			log_warn!(
+				self.logger,
+				"Pruning evicted {} of {} candidate channels with zero pinned nodes configured",
+				stats.candidate_channels - stats.kept_channels,
+				stats.candidate_channels
+			);
+		}
+		if !self.pruning_config.pinned_nodes.is_empty() && stats.pinned_channels == 0 {
+			if pinned_channels_candidate == 0 {
+				log_warn!(
+					self.logger,
+					"Configured {} pinned node(s) matched zero public bidirectional channels",
+					self.pruning_config.pinned_nodes.len()
+				);
+			} else {
+				log_warn!(
+					self.logger,
+					"Configured {} pinned node(s) kept 0 of {} matched public bidirectional channel(s)",
+					self.pruning_config.pinned_nodes.len(),
+					pinned_channels_candidate
+				);
+			}
+		}
+		if let Some(max_channels) = self.pruning_config.max_channels {
+			if pinned_channels_induced > max_channels {
+				log_warn!(
+					self.logger,
+					"Induced pinned channels ({}) exceed max_channels ({}); truncated to {} to enforce hard cap",
+					pinned_channels_induced,
+					max_channels,
+					stats.pinned_channels
+				);
 			}
 		}
 	}

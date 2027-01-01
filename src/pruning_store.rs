@@ -12,6 +12,7 @@ use hex_conservative::DisplayHex;
 use lightning::routing::gossip::NodeId;
 use tokio_postgres::Client;
 
+use crate::config;
 use crate::pruning::{PrevChannelState, PrevNodeState, PreviousPrunedState};
 
 pub(crate) const PRUNING_STATE_VERSION: i32 = 1;
@@ -549,6 +550,43 @@ pub(crate) fn evaluate_publish_guard(
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainDecision {
+	PruningActive,
+	Draining { disabled_at: i64 },
+	Complete,
+}
+
+pub(crate) fn evaluate_drain_decision(
+	config_active: bool,
+	meta_disabled_at: Option<i64>,
+	force_restamp_all: bool,
+	reference_timestamp: u32,
+	stamp_ts: u32,
+	snapshot_scopes: &[u64],
+) -> DrainDecision {
+	if config_active {
+		return DrainDecision::PruningActive;
+	}
+	let max_finite_scope = snapshot_scopes
+		.iter()
+		.copied()
+		.filter(|&scope| scope != u64::MAX)
+		.max()
+		.unwrap_or(0);
+	let drain_horizon = std::cmp::max(2 * u64::from(config::MAX_SNAPSHOT_SCOPE), max_finite_scope);
+	let next_disabled_at = if force_restamp_all {
+		i64::from(stamp_ts)
+	} else {
+		meta_disabled_at.unwrap_or_else(|| i64::from(stamp_ts))
+	};
+	if i64::from(reference_timestamp).saturating_sub(next_disabled_at) <= drain_horizon as i64 {
+		DrainDecision::Draining { disabled_at: next_disabled_at }
+	} else {
+		DrainDecision::Complete
+	}
+}
+
 pub(crate) fn generate_publish_nonce(previous: Option<i64>) -> i64 {
 	loop {
 		let mut hasher = RandomState::new().build_hasher();
@@ -981,6 +1019,18 @@ pub(crate) async fn commit_pruning_state(
 	tx.commit().await.unwrap();
 }
 
+pub(crate) async fn clear_pruning_state(client: &mut Client) {
+	let tx = client.transaction().await.unwrap();
+	tx.execute(
+		"TRUNCATE rgs_pruned_channels, rgs_pruned_nodes, rgs_pruning_events",
+		&[],
+	)
+	.await
+	.unwrap();
+	tx.execute("DELETE FROM rgs_pruning_meta", &[]).await.unwrap();
+	tx.commit().await.unwrap();
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1251,5 +1301,52 @@ mod tests {
 		let second = generate_publish_nonce(Some(first));
 		assert!(second >= 1);
 		assert_ne!(first, second);
+	}
+
+	#[test]
+	fn drain_decision_respects_horizon_restamp_and_re_enable() {
+		let day = 86_400u64;
+		let scopes = [day, 2 * day, 4 * day, 8 * day, 16 * day, 32 * day, u64::MAX];
+		let d0 = 1_767_225_600u32;
+
+		assert_eq!(
+			evaluate_drain_decision(true, Some(i64::from(d0)), false, d0 + 86_400, d0 + 86_400, &scopes),
+			DrainDecision::PruningActive
+		);
+
+		assert_eq!(
+			evaluate_drain_decision(false, None, false, d0, d0, &scopes),
+			DrainDecision::Draining { disabled_at: i64::from(d0) }
+		);
+
+		let d42 = d0 + 42 * day as u32;
+		assert_eq!(
+			evaluate_drain_decision(false, Some(i64::from(d0)), false, d42, d42, &scopes),
+			DrainDecision::Draining { disabled_at: i64::from(d0) }
+		);
+
+		let d43 = d0 + 43 * day as u32;
+		assert_eq!(
+			evaluate_drain_decision(false, Some(i64::from(d0)), false, d43, d43, &scopes),
+			DrainDecision::Complete
+		);
+
+		assert_eq!(
+			evaluate_drain_decision(false, Some(i64::from(d0)), true, d43, d43, &scopes),
+			DrainDecision::Draining { disabled_at: i64::from(d43) }
+		);
+
+		// Backward clock step keeps stamp_ts high-water mark so drain cannot expire early.
+		assert_eq!(
+			evaluate_drain_decision(false, Some(i64::from(d0)), true, d0 - 86_400, d0 + 86_400, &scopes),
+			DrainDecision::Draining { disabled_at: i64::from(d0 + 86_400) }
+		);
+
+		// Larger finite scope overrides 2 * MAX_SNAPSHOT_SCOPE.
+		let wide_scopes = [day, 50 * day, u64::MAX];
+		assert_eq!(
+			evaluate_drain_decision(false, Some(i64::from(d0)), false, d43, d43, &wide_scopes),
+			DrainDecision::Draining { disabled_at: i64::from(d0) }
+		);
 	}
 }

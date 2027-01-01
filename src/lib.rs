@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use bitcoin::blockdata::constants::ChainHash;
 
-use lightning::log_info;
+use lightning::{log_info, log_warn};
 use lightning::routing::gossip::{NetworkGraph, NodeId};
 use lightning::util::logger::Logger;
 use lightning::util::ser::{ReadableArgs, Writeable};
@@ -30,6 +30,7 @@ use tokio_postgres::{Client, NoTls};
 use crate::config::SYMLINK_GRANULARITY_INTERVAL;
 use crate::lookup::{DeltaSet, PrunedSnapshotView};
 use crate::persistence::GossipPersister;
+use crate::pruning::PruningConfig;
 use crate::serialization::{MutatedNodeProperties, NodeSerializationStrategy, SerializationSet, UpdateSerialization};
 use crate::snapshot::Snapshotter;
 use crate::types::{RGSSLogger, GossipMessage};
@@ -59,7 +60,8 @@ const GOSSIP_PREFIX: [u8; 3] = [76, 68, 75];
 
 pub struct RapidSyncProcessor<L: Deref> where L::Target: Logger {
 	network_graph: Arc<NetworkGraph<L>>,
-	logger: L
+	logger: L,
+	pruning_config: PruningConfig,
 }
 
 pub struct SerializedResponse {
@@ -79,6 +81,23 @@ pub struct SerializedResponse {
 
 impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Target: Logger {
 	pub fn new(logger: L) -> Self {
+		let pruning_config = PruningConfig::from_env()
+			.unwrap_or_else(|err| panic!("Invalid pruning configuration: {}", err));
+		Self::with_pruning(logger, pruning_config)
+	}
+
+	pub fn with_pruning(logger: L, pruning_config: PruningConfig) -> Self {
+		pruning_config
+			.validate()
+			.unwrap_or_else(|err| panic!("Invalid pruning configuration: {}", err));
+		if !pruning_config.is_active() && !pruning_config.pinned_nodes.is_empty() {
+			log_warn!(
+				logger,
+				"{} specifies {} node(s), but snapshot pruning is inactive (no max_channels, max_nodes, or min_capacity_sats limit configured)",
+				pruning::ENV_PINNED_NODES,
+				pruning_config.pinned_nodes.len()
+			);
+		}
 		let network = config::network();
 		let network_graph = if let Ok(file) = File::open(&config::network_graph_cache_path()) {
 			log_info!(logger, "Initializing from cached network graph…");
@@ -97,7 +116,8 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 		let arc_network_graph = Arc::new(network_graph);
 		Self {
 			network_graph: arc_network_graph,
-			logger
+			logger,
+			pruning_config,
 		}
 	}
 
@@ -182,7 +202,13 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 		}
 
 		// start the gossip snapshotting service
-		Snapshotter::new(Arc::clone(&self.network_graph), self.logger.clone()).snapshot_gossip().await;
+		Snapshotter::with_pruning(
+			Arc::clone(&self.network_graph),
+			self.logger.clone(),
+			self.pruning_config.clone(),
+		)
+		.snapshot_gossip()
+		.await;
 	}
 }
 
