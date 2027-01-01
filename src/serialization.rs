@@ -1,5 +1,6 @@
-use std::cmp::max;
+use std::cmp::{max, min};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitcoin::blockdata::constants::ChainHash;
@@ -122,7 +123,19 @@ struct FullUpdateValueHistograms {
 	htlc_maximum_msat: HashMap<u64, usize>,
 }
 
+#[cfg(test)]
 pub(super) fn serialize_delta_set(channel_delta_set: DeltaSet, node_delta_set: NodeDeltaSet, last_sync_timestamp: u32) -> SerializationSet {
+	let current_timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+	serialize_delta_set_at(channel_delta_set, node_delta_set, last_sync_timestamp, current_timestamp, None)
+}
+
+pub(super) fn serialize_delta_set_at(
+	channel_delta_set: DeltaSet,
+	node_delta_set: NodeDeltaSet,
+	last_sync_timestamp: u32,
+	current_timestamp: u32,
+	clamp_reference_timestamp: Option<u32>,
+) -> SerializationSet {
 	let mut serialization_set = SerializationSet {
 		announcements: vec![],
 		updates: vec![],
@@ -150,7 +163,9 @@ pub(super) fn serialize_delta_set(channel_delta_set: DeltaSet, node_delta_set: N
 	};
 
 	// if the previous seen update happened more than 6 days ago, the client may have pruned it, and an incremental update wouldn't work
-	let non_incremental_previous_update_threshold_timestamp = SystemTime::now().checked_sub(config::CHANNEL_REMINDER_AGE).unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+	let non_incremental_previous_update_threshold_timestamp =
+		current_timestamp.saturating_sub(config::CHANNEL_REMINDER_AGE.as_secs() as u32);
+	let mut has_forced_entry = false;
 
 	for (scid, channel_delta) in channel_delta_set.into_iter() {
 		// any announcement chain hash is gonna be the same value. Just set it from the first one.
@@ -163,7 +178,11 @@ pub(super) fn serialize_delta_set(channel_delta_set: DeltaSet, node_delta_set: N
 		} else {
 			false
 		};
-		let send_announcement = is_new_announcement || is_newly_included_announcement;
+		let is_reentered = channel_delta.forced_reentry;
+		if is_reentered {
+			has_forced_entry = true;
+		}
+		let send_announcement = is_new_announcement || is_newly_included_announcement || is_reentered;
 		if send_announcement {
 			serialization_set.latest_seen = max(serialization_set.latest_seen, current_announcement_seen);
 			let announcement_delta = channel_delta.announcement.unwrap();
@@ -205,8 +224,12 @@ pub(super) fn serialize_delta_set(channel_delta_set: DeltaSet, node_delta_set: N
 						record_full_update_in_histograms(&latest_update);
 						serialization_set.updates.push(UpdateSerialization::Full(latest_update));
 					}
-				} else if is_newly_included_announcement {
+				} else if is_newly_included_announcement || is_reentered {
 					if let Some(unannounced_update) = updates.last_update_before_seen {
+						// Gate histogram updates on re-entry so unpruned snapshots stay byte-identical.
+						if is_reentered {
+							record_full_update_in_histograms(&unannounced_update.update);
+						}
 						serialization_set.updates.push(UpdateSerialization::Full(unannounced_update.update));
 					}
 				} else if let Some(flags) = updates.serialization_update_flags {
@@ -232,6 +255,9 @@ pub(super) fn serialize_delta_set(channel_delta_set: DeltaSet, node_delta_set: N
 	serialization_set.node_mutations = node_delta_set.into_iter().filter_map(|(id, mut delta)| {
 		if delta.strategy.is_none() {
 			return None;
+		}
+		if delta.forced_reentry {
+			has_forced_entry = true;
 		}
 		if let Some(last_details_before_seen) = delta.last_details_before_seen.as_ref() {
 			if let Some(last_details_seen) = last_details_before_seen.seen {
@@ -263,6 +289,14 @@ pub(super) fn serialize_delta_set(channel_delta_set: DeltaSet, node_delta_set: N
 		}
 	}
 	serialization_set.node_announcement_feature_defaults = find_leading_histogram_entries(node_feature_histogram, config::NODE_DEFAULT_FEATURE_COUNT as usize);
+
+	if let Some(ref_ts) = clamp_reference_timestamp {
+		if has_forced_entry || serialization_set.latest_seen == 0 {
+			serialization_set.latest_seen = ref_ts;
+		} else {
+			serialization_set.latest_seen = min(serialization_set.latest_seen, ref_ts);
+		}
+	}
 
 	serialization_set
 }
@@ -394,4 +428,20 @@ pub(super) fn find_leading_histogram_entries(histogram: HashMap<&NodeFeatures, u
 	let mut entry_counts: Vec<_> = histogram.iter().filter(|&(_, &count)| count > 1).collect();
 	entry_counts.sort_by(|a, b| b.1.cmp(&a.1));
 	entry_counts.into_iter().take(count).map(|(&features, _count)| features.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::lookup::{DeltaSet, NodeDeltaSet};
+
+	#[test]
+	fn serialize_delta_set_wrapper_and_clamp_reference_timestamp() {
+		let empty_unclamped = serialize_delta_set(DeltaSet::new(), NodeDeltaSet::new(), 10_800);
+		assert_eq!(empty_unclamped.latest_seen, 0);
+
+		let empty_clamped =
+			serialize_delta_set_at(DeltaSet::new(), NodeDeltaSet::new(), 10_800, 21_600, Some(21_600));
+		assert_eq!(empty_clamped.latest_seen, 21_600);
+	}
 }

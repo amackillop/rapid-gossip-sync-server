@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use tokio_postgres::{Client, NoTls};
 
 use crate::config::SYMLINK_GRANULARITY_INTERVAL;
-use crate::lookup::DeltaSet;
+use crate::lookup::{DeltaSet, PrunedSnapshotView};
 use crate::persistence::GossipPersister;
 use crate::serialization::{MutatedNodeProperties, NodeSerializationStrategy, SerializationSet, UpdateSerialization};
 use crate::snapshot::Snapshotter;
@@ -38,6 +38,7 @@ mod downloader;
 mod tracking;
 mod lookup;
 mod persistence;
+mod pruning_store;
 mod serialization;
 mod snapshot;
 mod config;
@@ -258,25 +259,93 @@ fn serialize_empty_blob(current_timestamp: u64, serialization_version: u8) -> Ve
 	blob
 }
 
+#[cfg(test)]
 async fn calculate_delta<L: Deref + Clone>(network_graph: &NetworkGraph<L>, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, logger: L) -> SerializationSet where L::Target: Logger {
 	let client = connect_to_db().await;
+	let current_timestamp = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	calculate_delta_with_pruning(
+		network_graph,
+		&client,
+		last_sync_timestamp,
+		snapshot_reference_timestamp,
+		current_timestamp,
+		None,
+		logger,
+	)
+	.await
+}
 
-	network_graph.remove_stale_channels_and_tracking();
+pub(crate) async fn calculate_delta_with_pruning<L: Deref + Clone>(
+	network_graph: &NetworkGraph<L>,
+	client: &Client,
+	last_sync_timestamp: u32,
+	snapshot_reference_timestamp: Option<u64>,
+	current_timestamp: u64,
+	pruning_view: Option<&PrunedSnapshotView>,
+	logger: L,
+) -> SerializationSet where L::Target: Logger {
+	if pruning_view.is_none() {
+		network_graph.remove_stale_channels_and_tracking_with_time(current_timestamp);
+	}
 
 	// set a flag if the chain hash is prepended
 	// chain hash only necessary if either channel announcements or non-incremental updates are present
 	// for announcement-free incremental-only updates, chain hash can be skipped
 
 	let mut delta_set = DeltaSet::new();
-	lookup::fetch_channel_announcements(&mut delta_set, network_graph, &client, last_sync_timestamp, snapshot_reference_timestamp, logger.clone()).await;
+	lookup::fetch_channel_announcements(
+		&mut delta_set,
+		network_graph,
+		client,
+		last_sync_timestamp,
+		snapshot_reference_timestamp,
+		pruning_view,
+		logger.clone(),
+	)
+	.await;
 	log_info!(logger, "announcement channel count: {}", delta_set.len());
-	lookup::fetch_channel_updates(&mut delta_set, &client, last_sync_timestamp, logger.clone()).await;
+	let reentered_scids: Vec<i64> = if last_sync_timestamp > 0 {
+		delta_set
+			.iter()
+			.filter(|(_, delta)| delta.forced_reentry)
+			.map(|(&scid, _)| scid as i64)
+			.collect()
+	} else {
+		Vec::new()
+	};
+	lookup::fetch_channel_updates(
+		&mut delta_set,
+		client,
+		last_sync_timestamp,
+		&reentered_scids,
+		logger.clone(),
+	)
+	.await;
 	log_info!(logger, "update-fetched channel count: {}", delta_set.len());
-	let node_delta_set = lookup::fetch_node_updates(network_graph, &client, last_sync_timestamp, snapshot_reference_timestamp, logger.clone()).await;
+	let node_delta_set = lookup::fetch_node_updates(
+		network_graph,
+		client,
+		last_sync_timestamp,
+		snapshot_reference_timestamp,
+		pruning_view,
+		logger.clone(),
+	)
+	.await;
 	log_info!(logger, "update-fetched node count: {}", node_delta_set.len());
 	lookup::filter_delta_set(&mut delta_set, logger.clone());
 	log_info!(logger, "update-filtered channel count: {}", delta_set.len());
-	serialization::serialize_delta_set(delta_set, node_delta_set, last_sync_timestamp)
+	let clamp_reference_timestamp =
+		pruning_view.map(|_| snapshot_reference_timestamp.unwrap_or(current_timestamp) as u32);
+	serialization::serialize_delta_set_at(
+		delta_set,
+		node_delta_set,
+		last_sync_timestamp,
+		current_timestamp as u32,
+		clamp_reference_timestamp,
+	)
 }
 
 fn serialize_delta<L: Deref + Clone>(serialization_details: &SerializationSet, serialization_version: u8, logger: L) -> SerializedResponse where L::Target: Logger {

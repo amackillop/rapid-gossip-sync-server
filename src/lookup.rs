@@ -46,12 +46,22 @@ pub(super) struct DirectedUpdateDelta {
 	pub(super) serialization_update_flags: Option<u8>
 }
 
+pub(crate) struct PrunedSnapshotView {
+	pub(crate) selected_channels: Vec<u64>,
+	pub(crate) selected_nodes: HashSet<NodeId>,
+	pub(crate) channel_entered_at: HashMap<u64, u32>,
+	pub(crate) node_details_entered_at: HashMap<NodeId, Option<u32>>,
+	pub(crate) channel_enabled_flags: HashMap<u64, (bool, bool)>,
+	pub(crate) captured_node_details: HashMap<NodeId, NodeDetails>,
+}
+
 pub(super) struct ChannelDelta {
 	pub(super) announcement: Option<AnnouncementDelta>,
 	pub(super) updates: (Option<DirectedUpdateDelta>, Option<DirectedUpdateDelta>),
 	pub(super) first_bidirectional_updates_seen: Option<u32>,
 	/// The seen timestamp of the older of the two latest directional updates
 	pub(super) requires_reminder: bool,
+	pub(super) forced_reentry: bool,
 }
 
 pub(super) struct NodeDelta {
@@ -62,10 +72,12 @@ pub(super) struct NodeDelta {
 	pub(super) strategy: Option<NodeSerializationStrategy>,
 
 	/// The most recent node details that the client would have seen already
-	pub(super) last_details_before_seen: Option<NodeDetails>
+	pub(super) last_details_before_seen: Option<NodeDetails>,
+	pub(super) forced_reentry: bool,
 }
 
-pub(super) struct NodeDetails {
+#[derive(Clone)]
+pub(crate) struct NodeDetails {
 	pub(super) seen: Option<u32>,
 	pub(super) features: NodeFeatures,
 	pub(super) addresses: HashSet<SocketAddress>
@@ -78,6 +90,7 @@ impl Default for ChannelDelta {
 			updates: (None, None),
 			first_bidirectional_updates_seen: None,
 			requires_reminder: false,
+			forced_reentry: false,
 		}
 	}
 }
@@ -88,6 +101,7 @@ impl Default for NodeDelta {
 			latest_details: None,
 			last_details_before_seen: None,
 			strategy: None,
+			forced_reentry: false,
 		}
 	}
 }
@@ -125,9 +139,11 @@ fn should_snapshot_include_reminders<L: Deref>(last_sync_timestamp: u32, current
 /// whether they had been seen before.
 /// Also include all announcements for which the first update was announced
 /// after `last_sync_timestamp`
-pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaSet, network_graph: &NetworkGraph<L>, client: &Client, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, logger: L) where L::Target: Logger {
+pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaSet, network_graph: &NetworkGraph<L>, client: &Client, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, pruning_view: Option<&PrunedSnapshotView>, logger: L) where L::Target: Logger {
 	log_info!(logger, "Obtaining channel ids from network graph");
-	let channel_ids = {
+	let channel_ids = if let Some(view) = pruning_view {
+		view.selected_channels.iter().map(|&scid| scid as i64).collect::<Vec<_>>()
+	} else {
 		let read_only_graph = network_graph.read_only();
 		log_info!(logger, "Retrieved read-only network graph copy");
 		let channel_iterator = read_only_graph.channels().unordered_iter();
@@ -169,6 +185,13 @@ pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaS
 			funding_sats,
 			seen: current_seen_timestamp,
 		});
+		if let Some(view) = pruning_view {
+			if last_sync_timestamp > 0
+				&& view.channel_entered_at.get(&scid).copied().map_or(false, |ts| ts >= last_sync_timestamp)
+			{
+				current_channel_delta.forced_reentry = true;
+			}
+		}
 
 		announcement_count += 1;
 	}
@@ -305,25 +328,26 @@ pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaS
 				(*current_channel_delta).requires_reminder = true;
 				older_latest_directional_update_count += 1;
 
-				if let Some(current_channel_info) = network_graph.read_only().channel(scid) {
-					if current_channel_info.one_to_two.is_none() || current_channel_info.two_to_one.is_none() {
-						// we don't send reminders if we don't have bidirectional update data
-						continue;
-					}
-
-					if let Some(info) = current_channel_info.one_to_two.as_ref() {
-						let flags: u8 = if info.enabled { 0 } else { 2 };
-						let current_update = (*current_channel_delta).updates.0.get_or_insert(DirectedUpdateDelta::default());
-						current_update.serialization_update_flags = Some(flags);
-					}
-
-					if let Some(info) = current_channel_info.two_to_one.as_ref() {
-						let flags: u8 = if info.enabled { 1 } else { 3 };
-						let current_update = (*current_channel_delta).updates.1.get_or_insert(DirectedUpdateDelta::default());
-						current_update.serialization_update_flags = Some(flags);
-					}
+				let enabled_flags = if let Some(view) = pruning_view {
+					view.channel_enabled_flags.get(&scid).copied()
 				} else {
-					// we don't send reminders if we don't have the channel
+					network_graph.read_only().channel(scid).and_then(|current_channel_info| {
+						match (current_channel_info.one_to_two.as_ref(), current_channel_info.two_to_one.as_ref()) {
+							(Some(one_to_two), Some(two_to_one)) => Some((one_to_two.enabled, two_to_one.enabled)),
+							_ => None,
+						}
+					})
+				};
+				if let Some((dir0_enabled, dir1_enabled)) = enabled_flags {
+					let dir0_flags: u8 = if dir0_enabled { 0 } else { 2 };
+					let current_update = (*current_channel_delta).updates.0.get_or_insert(DirectedUpdateDelta::default());
+					current_update.serialization_update_flags = Some(dir0_flags);
+
+					let dir1_flags: u8 = if dir1_enabled { 1 } else { 3 };
+					let current_update = (*current_channel_delta).updates.1.get_or_insert(DirectedUpdateDelta::default());
+					current_update.serialization_update_flags = Some(dir1_flags);
+				} else {
+					// we don't send reminders if we don't have the channel or bidirectional update data
 					continue;
 				}
 
@@ -335,31 +359,55 @@ pub(super) async fn fetch_channel_announcements<L: Deref>(delta_set: &mut DeltaS
 	}
 }
 
-pub(super) async fn fetch_channel_updates<L: Deref>(delta_set: &mut DeltaSet, client: &Client, last_sync_timestamp: u32, logger: L) where L::Target: Logger {
+pub(super) async fn fetch_channel_updates<L: Deref>(delta_set: &mut DeltaSet, client: &Client, last_sync_timestamp: u32, reentered_scids: &[i64], logger: L) where L::Target: Logger {
 	let start = Instant::now();
 	let last_sync_timestamp_float = last_sync_timestamp as f64;
 
 	// get the latest channel update in each direction prior to last_sync_timestamp, provided
 	// there was an update in either direction that happened after the last sync (to avoid
 	// collecting too many reference updates)
-	let reference_rows = client.query_raw("
-		SELECT cu.id, d.direction, CAST(EXTRACT('epoch' from cu.seen) AS BIGINT) AS seen, cu.blob_signed
-		FROM (
-			SELECT DISTINCT short_channel_id
-			FROM channel_updates
-			WHERE seen >= TO_TIMESTAMP($1)
-		) AS recent_scids
-		CROSS JOIN (VALUES (false), (true)) AS d(direction)
-		JOIN LATERAL (
-			SELECT id, seen, blob_signed
-			FROM channel_updates
-			WHERE short_channel_id = recent_scids.short_channel_id
-				AND direction = d.direction
-				AND seen < TO_TIMESTAMP($1)
-			ORDER BY seen DESC
-			LIMIT 1
-		) cu ON true
-		", [last_sync_timestamp_float]).await.unwrap();
+	let reference_rows = if reentered_scids.is_empty() {
+		client.query_raw("
+			SELECT cu.id, d.direction, CAST(EXTRACT('epoch' from cu.seen) AS BIGINT) AS seen, cu.blob_signed
+			FROM (
+				SELECT DISTINCT short_channel_id
+				FROM channel_updates
+				WHERE seen >= TO_TIMESTAMP($1)
+			) AS recent_scids
+			CROSS JOIN (VALUES (false), (true)) AS d(direction)
+			JOIN LATERAL (
+				SELECT id, seen, blob_signed
+				FROM channel_updates
+				WHERE short_channel_id = recent_scids.short_channel_id
+					AND direction = d.direction
+					AND seen < TO_TIMESTAMP($1)
+				ORDER BY seen DESC
+				LIMIT 1
+			) cu ON true
+			", [last_sync_timestamp_float]).await.unwrap()
+	} else {
+		let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&last_sync_timestamp_float, &reentered_scids];
+		client.query_raw("
+			SELECT cu.id, d.direction, CAST(EXTRACT('epoch' from cu.seen) AS BIGINT) AS seen, cu.blob_signed
+			FROM (
+				SELECT DISTINCT short_channel_id
+				FROM channel_updates
+				WHERE seen >= TO_TIMESTAMP($1)
+				UNION
+				SELECT unnest($2::bigint[]) AS short_channel_id
+			) AS recent_scids
+			CROSS JOIN (VALUES (false), (true)) AS d(direction)
+			JOIN LATERAL (
+				SELECT id, seen, blob_signed
+				FROM channel_updates
+				WHERE short_channel_id = recent_scids.short_channel_id
+					AND direction = d.direction
+					AND seen < TO_TIMESTAMP($1)
+				ORDER BY seen DESC
+				LIMIT 1
+			) cu ON true
+			", params).await.unwrap()
+	};
 	let mut pinned_rows = Box::pin(reference_rows);
 
 	log_info!(logger, "Fetched reference rows in {:?}", start.elapsed());
@@ -487,11 +535,27 @@ pub(super) async fn fetch_channel_updates<L: Deref>(delta_set: &mut DeltaSet, cl
 	log_info!(logger, "Fetched + processed intermediate rows ({}) (delta size: {}): {:?}", intermediate_update_count, delta_set.len(), start.elapsed());
 }
 
-pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &NetworkGraph<L>, client: &Client, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, logger: L) -> NodeDeltaSet where L::Target: Logger {
+pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &NetworkGraph<L>, client: &Client, last_sync_timestamp: u32, snapshot_reference_timestamp: Option<u64>, pruning_view: Option<&PrunedSnapshotView>, logger: L) -> NodeDeltaSet where L::Target: Logger {
 	let start = Instant::now();
 	let last_sync_timestamp_float = last_sync_timestamp as f64;
 
-	let mut delta_set: NodeDeltaSet = {
+	let mut delta_set: NodeDeltaSet = if let Some(view) = pruning_view {
+		view.selected_nodes
+			.iter()
+			.filter_map(|node_id| {
+				let details = view.captured_node_details.get(node_id)?;
+				Some((
+					*node_id,
+					NodeDelta {
+						latest_details: Some(details.clone()),
+						strategy: None,
+						last_details_before_seen: None,
+						forced_reentry: false,
+					},
+				))
+			})
+			.collect()
+	} else {
 		let read_only_graph = network_graph.read_only();
 		read_only_graph.nodes().unordered_iter().flat_map(|(node_id, node_info)| {
 			let details: NodeDetails = if let Some(details) = node_info.announcement_info.as_ref() {
@@ -507,6 +571,7 @@ pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &Network
 				latest_details: Some(details),
 				strategy: None,
 				last_details_before_seen: None,
+				forced_reentry: false,
 			}))
 		}).collect()
 	};
@@ -669,6 +734,30 @@ pub(super) async fn fetch_node_updates<L: Deref + Clone>(network_graph: &Network
 	}
 	log_info!(logger, "Fetched + processed intermediate node announcement rows ({}) (delta size: {}): {:?}", intermediate_update_count, delta_set.len(), start.elapsed());
 
+	if let Some(view) = pruning_view {
+		if last_sync_timestamp == 0 {
+			for node_delta in delta_set.values_mut() {
+				if node_delta.latest_details.is_some() {
+					node_delta.strategy = Some(NodeSerializationStrategy::Full);
+				}
+			}
+		} else {
+			for (node_id, node_delta) in delta_set.iter_mut() {
+				if node_delta.latest_details.is_some()
+					&& view
+						.node_details_entered_at
+						.get(node_id)
+						.copied()
+						.flatten()
+						.map_or(false, |ts| ts >= last_sync_timestamp)
+				{
+					node_delta.strategy = Some(NodeSerializationStrategy::Full);
+					node_delta.forced_reentry = true;
+				}
+			}
+		}
+	}
+
 	delta_set
 }
 
@@ -697,7 +786,7 @@ pub(super) fn filter_delta_set<L: Deref>(delta_set: &mut DeltaSet, logger: L) wh
 		let direction_a_meets_criteria = update_meets_criteria(&v.updates.0);
 		let direction_b_meets_criteria = update_meets_criteria(&v.updates.1);
 
-		if !v.requires_reminder && !direction_a_meets_criteria && !direction_b_meets_criteria {
+		if !v.requires_reminder && !v.forced_reentry && !direction_a_meets_criteria && !direction_b_meets_criteria {
 			delta_set.remove(&k);
 		}
 	}
