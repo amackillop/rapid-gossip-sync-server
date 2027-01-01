@@ -4000,3 +4000,182 @@ async fn test_day_5k_reminder_window_at_hourly_interval() {
 
 	clean_test_db().await;
 }
+
+fn count_bin_symlinks(dir: &str) -> usize {
+	fs::read_dir(dir)
+		.unwrap()
+		.flatten()
+		.filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("bin"))
+		.count()
+}
+
+fn read_dir_files_sorted(dir: &str) -> Vec<(String, Vec<u8>)> {
+	let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+		.unwrap()
+		.flatten()
+		.filter(|entry| entry.path().is_file())
+		.map(|entry| {
+			let name = entry.file_name().to_string_lossy().into_owned();
+			let bytes = fs::read(entry.path()).unwrap();
+			(name, bytes)
+		})
+		.collect();
+	entries.sort_by(|a, b| a.0.cmp(&b.0));
+	entries
+}
+
+fn test_scopes_for(interval: u64) -> Vec<u64> {
+	let mut scopes = Vec::new();
+	let mut scope = interval;
+	loop {
+		scopes.push(scope);
+		if scope >= config::MAX_SNAPSHOT_SCOPE as u64 {
+			scopes.push(u64::MAX);
+			break;
+		}
+		scope = scope.saturating_mul(2);
+	}
+	scopes
+}
+
+#[tokio::test]
+async fn test_bounded_symlinks_exact_counts_and_boundaries() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r0 = TEST_BASE_TS;
+	let t_seed = (r0 - 600) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1801, 1, 2, 2_000_000, t_seed, t_seed, 10, 11).await;
+
+	let cases = [
+		("1h_1h", SLOT_1H, SLOT_1H, 514usize, 512 * SLOT_1H, 513 * SLOT_1H),
+		("3h_1h", SLOT_3H, SLOT_1H, 770usize, 768 * SLOT_1H, 769 * SLOT_1H),
+		("3h_3h", SLOT_3H, SLOT_3H, 258usize, 256 * SLOT_3H, 257 * SLOT_3H),
+	];
+
+	for (label, interval, granularity, expected_links, max_finite_scope, past_scope) in cases {
+		let snap_cfg = snapshot_config::SnapshotConfig {
+			snapshot_interval: interval as u32,
+			symlink_granularity_interval: granularity as u32,
+			enable_v1: false,
+			bound_symlinks_to_scope: true,
+		};
+		let snapshotter = Snapshotter::with_config(
+			network_graph.clone(),
+			logger.clone(),
+			crate::pruning::PruningConfig::unbounded(),
+			snap_cfg,
+		);
+		let cache_path = format!("{}/{}", cache_sanitizer.cache_path(), label);
+		let scopes = test_scopes_for(interval);
+		snapshotter
+			.generate_snapshots_at(granularity, interval, &scopes, &cache_path, None, r0)
+			.await;
+
+		let v2_sym_dir = format!("{}/symlinks/v2", cache_path);
+		assert_eq!(count_bin_symlinks(&v2_sym_dir), expected_links, "case {}", label);
+		assert_eq!(count_bin_symlinks(&format!("{}/symlinks", cache_path)), 0, "case {}", label);
+		assert_eq!(
+			read_dir_files_sorted(&format!("{}/snapshots", cache_path)).len(),
+			0,
+			"case {}",
+			label
+		);
+
+		let full_blob = fs::read(format!("{}/0.bin", v2_sym_dir)).unwrap();
+		assert_eq!(v2_wire_summary(&full_blob).announcement_count, 1, "case {}", label);
+
+		let dummy_blob = fs::read(format!("{}/{}.bin", v2_sym_dir, r0)).unwrap();
+		assert_eq!(dummy_blob.len(), 53, "case {}", label);
+		assert_eq!(wire_header_timestamp(&dummy_blob), r0 as u32, "case {}", label);
+
+		let boundary_link = format!("{}/{}.bin", v2_sym_dir, r0 - max_finite_scope);
+		let target = fs::read_link(&boundary_link).unwrap().to_string_lossy().into_owned();
+		assert!(
+			target.contains(&format!("__range:{}-scope__", max_finite_scope)),
+			"case {} unexpected boundary target: {}",
+			label,
+			target
+		);
+		assert!(
+			!std::path::Path::new(&format!("{}/{}.bin", v2_sym_dir, r0 - past_scope)).exists(),
+			"case {} should omit link past max_finite_scope",
+			label
+		);
+	}
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_disable_v1_byte_identical_v2_and_cleans_legacy_v1_on_swap() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r0 = TEST_BASE_TS;
+	let t_seed = (r0 - 600) as u32;
+	// Use identical update fields across directions so upstream's HashMap mode tie-breaking stays deterministic.
+	for (scid, a, b, cap) in [(1901u64, 1u64, 2u64, 5_000_000u64), (1902, 3, 4, 1_000_000)] {
+		let (mut persister, receiver) = GossipPersister::new(logger.clone()).await;
+		let ann = generate_channel_announcement_between_nodes(scid, &test_secret_key(a), &test_secret_key(b));
+		let u0 = generate_update(scid, false, t_seed, 40, 1_000, 100_000_000, 10, 100);
+		let u1 = generate_update(scid, true, t_seed, 40, 1_000, 100_000_000, 10, 100);
+		network_graph.update_channel_from_announcement_no_lookup(&ann).unwrap();
+		network_graph.update_channel_unsigned(&u0.contents).unwrap();
+		network_graph.update_channel_unsigned(&u1.contents).unwrap();
+		receiver.send(GossipMessage::ChannelAnnouncement(ann, cap, Some(t_seed))).await.unwrap();
+		receiver.send(GossipMessage::ChannelUpdate(u0, Some(t_seed))).await.unwrap();
+		receiver.send(GossipMessage::ChannelUpdate(u1, Some(t_seed))).await.unwrap();
+		drop(receiver);
+		persister.persist_gossip().await;
+		tokio::task::spawn_blocking(move || drop(persister)).await.unwrap();
+	}
+
+	let pruning_cfg = crate::pruning::PruningConfig {
+		max_channels: Some(1),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let scopes = test_scopes_for(SLOT_1H);
+	let cache_path = cache_sanitizer.cache_path();
+
+	let cfg_with_v1 = snapshot_config::SnapshotConfig {
+		snapshot_interval: SLOT_1H as u32,
+		symlink_granularity_interval: SLOT_1H as u32,
+		enable_v1: true,
+		bound_symlinks_to_scope: true,
+	};
+	Snapshotter::with_config(network_graph.clone(), logger.clone(), pruning_cfg.clone(), cfg_with_v1)
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes, &cache_path, None, r0)
+		.await;
+	assert_eq!(count_bin_symlinks(&format!("{}/symlinks", cache_path)), 514);
+	assert!(!read_dir_files_sorted(&format!("{}/snapshots", cache_path)).is_empty());
+	let v2_with_v1 = read_dir_files_sorted(&format!("{}/snapshots/v2", cache_path));
+	let pruned_with_v1 = read_dir_files_sorted(&format!("{}/snapshots/v2/pruned", cache_path));
+
+	let cfg_without_v1 = snapshot_config::SnapshotConfig {
+		enable_v1: false,
+		..cfg_with_v1
+	};
+	Snapshotter::with_config(network_graph.clone(), logger.clone(), pruning_cfg, cfg_without_v1)
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes, &cache_path, None, r0)
+		.await;
+
+	assert_eq!(count_bin_symlinks(&format!("{}/symlinks", cache_path)), 0);
+	assert!(read_dir_files_sorted(&format!("{}/snapshots", cache_path)).is_empty());
+	assert_eq!(count_bin_symlinks(&format!("{}/symlinks/v2", cache_path)), 514);
+	assert_eq!(count_bin_symlinks(&format!("{}/symlinks/v2/pruned", cache_path)), 514);
+	assert!(std::path::Path::new(&format!("{}/symlinks/update_time.txt", cache_path)).exists());
+	assert!(std::path::Path::new(&format!("{}/symlinks/snapshot_stats.json", cache_path)).exists());
+
+	assert_eq!(read_dir_files_sorted(&format!("{}/snapshots/v2", cache_path)), v2_with_v1);
+	assert_eq!(
+		read_dir_files_sorted(&format!("{}/snapshots/v2/pruned", cache_path)),
+		pruned_with_v1
+	);
+
+	clean_test_db().await;
+}

@@ -22,7 +22,9 @@ python3 -m http.server 8011
 ```
 
 The snapshots will be accessible via `http://localhost:8011/{timestamp}.bin`. The first timestamp value should be 0,
-and subsequent timestamps will be extracted from the snapshots themselves by the RGS client.
+and subsequent timestamps will be extracted from the snapshots themselves by the RGS client. When
+`RAPID_GOSSIP_SYNC_SERVER_ENABLE_V1=false`, root v1 `{timestamp}.bin` links are omitted, so serve
+`<cache_path>/symlinks/v2` instead.
 
 Note that this is pretty much the same functionality you would need in a production environment, except hopefully using
 something more robust than Python's `http.server` module.
@@ -43,6 +45,8 @@ can be made by setting environment variables, whose usage is as follows:
 | RAPID_GOSSIP_SYNC_SERVER_NETWORK           | mainnet             | Network to operate in. Possible values are mainnet, testnet, signet, regtest                               |
 | RAPID_GOSSIP_SYNC_SERVER_SNAPSHOT_INTERVAL            | 10800               | The interval in seconds between snapshots (must be a multiple of `RAPID_GOSSIP_SYNC_SERVER_SYMLINK_GRANULARITY_INTERVAL`) |
 | RAPID_GOSSIP_SYNC_SERVER_SYMLINK_GRANULARITY_INTERVAL | 10800               | The interval in seconds between generated timestamp symlinks (minimum `3600`)                                               |
+| RAPID_GOSSIP_SYNC_SERVER_ENABLE_V1                    | true                | Emit legacy v1 snapshots and root symlinks alongside v2 outputs                                                             |
+| RAPID_GOSSIP_SYNC_SERVER_BOUND_SYMLINKS_TO_SCOPE      | false               | Emit symlinks only for `0.bin`, `<reference>.bin`, and the finite delta window; requires HTTP server fallback to `0.bin`    |
 | BITCOIN_REST_DOMAIN                        | 127.0.0.1           | Domain of the [bitcoind REST server](https://github.com/bitcoin/bitcoin/blob/master/doc/REST-interface.md) |
 | BITCOIN_REST_PORT                          | 8332                | HTTP port of the bitcoind REST server                                                                      |
 | BITCOIN_REST_PATH                          | /rest/              | Path infix to access the bitcoind REST endpoints                                                           |

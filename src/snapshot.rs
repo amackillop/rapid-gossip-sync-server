@@ -281,11 +281,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			}
 		}
 		let dual_endpoints = self.pruning_config.is_active();
-		let suffixes: &[(&str, &str)] = if dual_endpoints {
-			&[("", ""), ("/v2", "../"), ("/v2/pruned", "../../")]
-		} else {
-			&[("", ""), ("/v2", "../")]
-		};
+		let suffixes = active_suffixes(self.snapshot_config.enable_v1, dual_endpoints);
 		for &(suffix, _) in suffixes {
 			let versioned_snapshot_directory = format!("{}{}", pending_snapshot_directory, suffix);
 			let versioned_symlink_directory = format!("{}{}", pending_symlink_directory, suffix);
@@ -955,8 +951,6 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				}
 				full_counts.nodes = nodes.len();
 			}
-			let snapshot_v1 =
-				super::serialize_delta(&delta, 1, snapshot_interval, self.logger.clone());
 			let snapshot_v2 =
 				super::serialize_delta(&delta, 2, snapshot_interval, self.logger.clone());
 
@@ -964,20 +958,25 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip",
 				reference_timestamp, current_scope, current_last_sync_timestamp
 			);
-			let snapshot_path_v1 = format!("{}/{}", pending_snapshot_directory, snapshot_filename);
 			let snapshot_path_v2 = format!("{}/v2/{}", pending_snapshot_directory, snapshot_filename);
 			log_info!(
 				self.logger,
 				"Persisting {}-second snapshot: {} ({} messages, {} announcements, {} updates ({} full, {} incremental))",
 				current_scope,
 				snapshot_filename,
-				snapshot_v1.message_count,
-				snapshot_v1.channel_announcement_count,
-				snapshot_v1.update_count,
-				snapshot_v1.update_count_full,
-				snapshot_v1.update_count_incremental
+				snapshot_v2.message_count,
+				snapshot_v2.channel_announcement_count,
+				snapshot_v2.update_count,
+				snapshot_v2.update_count_full,
+				snapshot_v2.update_count_incremental
 			);
-			fs::write(&snapshot_path_v1, snapshot_v1.data).unwrap();
+			if self.snapshot_config.enable_v1 {
+				let snapshot_v1 =
+					super::serialize_delta(&delta, 1, snapshot_interval, self.logger.clone());
+				let snapshot_path_v1 =
+					format!("{}/{}", pending_snapshot_directory, snapshot_filename);
+				fs::write(&snapshot_path_v1, snapshot_v1.data).unwrap();
+			}
 			fs::write(&snapshot_path_v2, snapshot_v2.data).unwrap();
 			snapshot_filenames_by_scope.insert(current_scope, snapshot_filename);
 		}
@@ -1036,32 +1035,35 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			)
 			.await;
 
-			let snapshot_v1 = super::serialize_delta(
-				&unpruned_delta,
-				1,
-				snapshot_interval,
-				self.logger.clone(),
-			);
 			let snapshot_v2 = super::serialize_delta(
 				&unpruned_delta,
 				2,
 				snapshot_interval,
 				self.logger.clone(),
 			);
-			let snapshot_path_v1 = format!("{}/{}", pending_snapshot_directory, snapshot_filename);
 			let snapshot_path_v2 = format!("{}/v2/{}", pending_snapshot_directory, snapshot_filename);
 			log_info!(
 				self.logger,
 				"Persisting {}-second snapshot: {} ({} messages, {} announcements, {} updates ({} full, {} incremental))",
 				current_scope,
 				snapshot_filename,
-				snapshot_v1.message_count,
-				snapshot_v1.channel_announcement_count,
-				snapshot_v1.update_count,
-				snapshot_v1.update_count_full,
-				snapshot_v1.update_count_incremental
+				snapshot_v2.message_count,
+				snapshot_v2.channel_announcement_count,
+				snapshot_v2.update_count,
+				snapshot_v2.update_count_full,
+				snapshot_v2.update_count_incremental
 			);
-			fs::write(&snapshot_path_v1, snapshot_v1.data).unwrap();
+			if self.snapshot_config.enable_v1 {
+				let snapshot_v1 = super::serialize_delta(
+					&unpruned_delta,
+					1,
+					snapshot_interval,
+					self.logger.clone(),
+				);
+				let snapshot_path_v1 =
+					format!("{}/{}", pending_snapshot_directory, snapshot_filename);
+				fs::write(&snapshot_path_v1, snapshot_v1.data).unwrap();
+			}
 			fs::write(&snapshot_path_v2, snapshot_v2.data).unwrap();
 			snapshot_filenames_by_scope.insert(current_scope, snapshot_filename);
 		}
@@ -1120,8 +1122,10 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		{
 			// create dummy snapshots and symlinks for every active suffix
 			let dummy_filename = "empty_delta.lngossip";
-			let dummy_snapshot_v1 =
-				super::serialize_empty_blob(reference_timestamp, 1, granularity_interval);
+			let dummy_snapshot_v1 = self
+				.snapshot_config
+				.enable_v1
+				.then(|| super::serialize_empty_blob(reference_timestamp, 1, granularity_interval));
 			let dummy_snapshot_v2 =
 				super::serialize_empty_blob(reference_timestamp, 2, granularity_interval);
 
@@ -1130,7 +1134,13 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			for &(suffix, path_to_root) in suffixes {
 				let dummy_snapshot_path =
 					format!("{}{}/{}", pending_snapshot_directory, suffix, dummy_filename);
-				let bytes = if suffix.is_empty() { &dummy_snapshot_v1 } else { &dummy_snapshot_v2 };
+				let bytes = if suffix.is_empty() {
+					dummy_snapshot_v1
+						.as_deref()
+						.expect("v1 suffix is only active when enable_v1 is true")
+				} else {
+					&dummy_snapshot_v2
+				};
 				fs::write(&dummy_snapshot_path, bytes).unwrap();
 
 				let dummy_symlink_path =
@@ -1144,12 +1154,13 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			}
 		}
 
-		// Number of intervals since Jan 1, 2022, a few months before RGS server was released.
-		let mut symlink_count = (reference_timestamp - 1640995200) / granularity_interval;
-		if let Some(max_symlink_count) = max_symlink_count {
-			// this is primarily useful for testing
-			symlink_count = std::cmp::min(symlink_count, max_symlink_count);
-		};
+		let symlink_count = compute_symlink_count(
+			reference_timestamp,
+			granularity_interval,
+			snapshot_scopes,
+			self.snapshot_config.bound_symlinks_to_scope,
+			max_symlink_count,
+		);
 
 		for i in 0..symlink_count {
 			// let's create non-dummy-symlinks
@@ -1295,6 +1306,45 @@ struct GraphChannelSnapshot {
 	node_two: NodeId,
 	dir0_enabled: bool,
 	dir1_enabled: bool,
+}
+
+fn active_suffixes(enable_v1: bool, dual_endpoints: bool) -> &'static [(&'static str, &'static str)] {
+	match (enable_v1, dual_endpoints) {
+		(true, true) => &[("", ""), ("/v2", "../"), ("/v2/pruned", "../../")],
+		(true, false) => &[("", ""), ("/v2", "../")],
+		(false, true) => &[("/v2", "../"), ("/v2/pruned", "../../")],
+		(false, false) => &[("/v2", "../")],
+	}
+}
+
+fn compute_symlink_count(
+	reference_timestamp: u64,
+	granularity_interval: u64,
+	snapshot_scopes: &[u64],
+	bound_symlinks_to_scope: bool,
+	max_symlink_count: Option<u64>,
+) -> u64 {
+	// Jan 1, 2022 00:00:00 UTC, a few months before RGS server was released.
+	const RGS_HISTORY_EPOCH: u64 = 1_640_995_200;
+	let history_count =
+		reference_timestamp.saturating_sub(RGS_HISTORY_EPOCH) / granularity_interval;
+	let mut symlink_count = if bound_symlinks_to_scope {
+		let max_finite_scope = snapshot_scopes
+			.iter()
+			.copied()
+			.filter(|&s| s != u64::MAX)
+			.max()
+			.unwrap_or(0);
+		let bounded_count = (max_finite_scope / granularity_interval).saturating_add(1);
+		std::cmp::min(history_count.max(1), bounded_count)
+	} else {
+		history_count
+	};
+	if let Some(max_symlink_count) = max_symlink_count {
+		// this is primarily useful for testing
+		symlink_count = std::cmp::min(symlink_count, max_symlink_count);
+	}
+	symlink_count
 }
 
 fn compute_snapshot_scopes(snapshot_interval: u64, max_snapshot_scope: u64) -> Vec<u64> {
@@ -1600,5 +1650,28 @@ mod tests {
 		assert_eq!(next_snapshot_sleep_secs(3_600, 7_205, 3_600), 0);
 		assert_eq!(next_snapshot_sleep_secs(3_600, 7_260, 3_600), 0);
 		assert_eq!(next_snapshot_sleep_secs(7_200, 3_660, 3_600), 3_545);
+	}
+
+	#[test]
+	fn active_suffixes_respects_enable_v1_and_dual_endpoints() {
+		assert_eq!(active_suffixes(true, true), &[("", ""), ("/v2", "../"), ("/v2/pruned", "../../")]);
+		assert_eq!(active_suffixes(true, false), &[("", ""), ("/v2", "../")]);
+		assert_eq!(active_suffixes(false, true), &[("/v2", "../"), ("/v2/pruned", "../../")]);
+		assert_eq!(active_suffixes(false, false), &[("/v2", "../")]);
+	}
+
+	#[test]
+	fn compute_symlink_count_bounds_to_max_finite_scope() {
+		let ts_2027 = 1_798_761_600u64;
+		let scopes_1h = compute_snapshot_scopes(3_600, config::MAX_SNAPSHOT_SCOPE as u64);
+		let scopes_3h = compute_snapshot_scopes(10_800, config::MAX_SNAPSHOT_SCOPE as u64);
+
+		// Add 1 for the dummy <reference>.bin link when comparing total links per variant.
+		assert_eq!(compute_symlink_count(ts_2027, 3_600, &scopes_1h, true, None) + 1, 514);
+		assert_eq!(compute_symlink_count(ts_2027, 3_600, &scopes_3h, true, None) + 1, 770);
+		assert_eq!(compute_symlink_count(ts_2027, 10_800, &scopes_3h, true, None) + 1, 258);
+		assert_eq!(compute_symlink_count(ts_2027, 3_600, &scopes_1h, false, None), 43_824);
+		assert_eq!(compute_symlink_count(ts_2027, 3_600, &scopes_1h, true, Some(10)), 10);
+		assert_eq!(compute_symlink_count(1_600_000_000, 3_600, &scopes_1h, true, None), 1);
 	}
 }

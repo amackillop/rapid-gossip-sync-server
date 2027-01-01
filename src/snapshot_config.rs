@@ -6,10 +6,15 @@ use std::num::ParseIntError;
 pub const ENV_SNAPSHOT_INTERVAL: &str = "RAPID_GOSSIP_SYNC_SERVER_SNAPSHOT_INTERVAL";
 pub const ENV_SYMLINK_GRANULARITY_INTERVAL: &str =
 	"RAPID_GOSSIP_SYNC_SERVER_SYMLINK_GRANULARITY_INTERVAL";
+pub const ENV_ENABLE_V1: &str = "RAPID_GOSSIP_SYNC_SERVER_ENABLE_V1";
+pub const ENV_BOUND_SYMLINKS_TO_SCOPE: &str =
+	"RAPID_GOSSIP_SYNC_SERVER_BOUND_SYMLINKS_TO_SCOPE";
 
 pub const DEFAULT_SNAPSHOT_INTERVAL: u32 = 3600 * 3;
 pub const DEFAULT_SYMLINK_GRANULARITY_INTERVAL: u32 = 3600 * 3;
 pub const MIN_SYMLINK_GRANULARITY_INTERVAL: u32 = 3600;
+pub const DEFAULT_ENABLE_V1: bool = true;
+pub const DEFAULT_BOUND_SYMLINKS_TO_SCOPE: bool = false;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotConfigError {
@@ -21,6 +26,10 @@ pub enum SnapshotConfigError {
 		var: &'static str,
 		value: String,
 		source: ParseIntError,
+	},
+	InvalidBool {
+		var: &'static str,
+		value: String,
 	},
 	SnapshotIntervalZero,
 	SymlinkGranularityTooSmall {
@@ -41,6 +50,13 @@ impl fmt::Display for SnapshotConfigError {
 			}
 			SnapshotConfigError::InvalidInteger { var, value, source } => {
 				write!(f, "{} has invalid integer value {:?}: {}", var, value, source)
+			}
+			SnapshotConfigError::InvalidBool { var, value } => {
+				write!(
+					f,
+					"{} must be a boolean ('true', 'false', '1', or '0'), got {:?}",
+					var, value
+				)
 			}
 			SnapshotConfigError::SnapshotIntervalZero => {
 				write!(f, "{} must be positive", ENV_SNAPSHOT_INTERVAL)
@@ -84,6 +100,10 @@ pub struct SnapshotConfig {
 	pub snapshot_interval: u32,
 	/// Seconds between generated timestamp symlinks (`>= MIN_SYMLINK_GRANULARITY_INTERVAL`).
 	pub symlink_granularity_interval: u32,
+	/// Emit legacy v1 snapshots and root symlinks alongside v2 outputs.
+	pub enable_v1: bool,
+	/// Emit timestamp symlinks only through the largest finite scope instead of back to 2022-01-01.
+	pub bound_symlinks_to_scope: bool,
 }
 
 impl Default for SnapshotConfig {
@@ -91,6 +111,8 @@ impl Default for SnapshotConfig {
 		Self {
 			snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
 			symlink_granularity_interval: DEFAULT_SYMLINK_GRANULARITY_INTERVAL,
+			enable_v1: DEFAULT_ENABLE_V1,
+			bound_symlinks_to_scope: DEFAULT_BOUND_SYMLINKS_TO_SCOPE,
 		}
 	}
 }
@@ -138,10 +160,39 @@ impl SnapshotConfig {
 			ENV_SYMLINK_GRANULARITY_INTERVAL,
 			DEFAULT_SYMLINK_GRANULARITY_INTERVAL,
 		)?;
+		let enable_v1 = parse_bool_or_default(&lookup, ENV_ENABLE_V1, DEFAULT_ENABLE_V1)?;
+		let bound_symlinks_to_scope = parse_bool_or_default(
+			&lookup,
+			ENV_BOUND_SYMLINKS_TO_SCOPE,
+			DEFAULT_BOUND_SYMLINKS_TO_SCOPE,
+		)?;
 
-		let config = Self { snapshot_interval, symlink_granularity_interval };
+		let config = Self {
+			snapshot_interval,
+			symlink_granularity_interval,
+			enable_v1,
+			bound_symlinks_to_scope,
+		};
 		config.validate()?;
 		Ok(config)
+	}
+}
+
+fn parse_bool_or_default<F>(
+	lookup: &F,
+	var: &'static str,
+	default: bool,
+) -> Result<bool, SnapshotConfigError>
+where
+	F: Fn(&'static str) -> Result<Option<String>, SnapshotConfigError>,
+{
+	match lookup(var)? {
+		Some(raw) => match raw.to_ascii_lowercase().as_str() {
+			"true" | "1" => Ok(true),
+			"false" | "0" => Ok(false),
+			_ => Err(SnapshotConfigError::InvalidBool { var, value: raw }),
+		},
+		None => Ok(default),
 	}
 }
 
@@ -194,6 +245,51 @@ mod tests {
 		assert_eq!(cfg, SnapshotConfig::default());
 		assert_eq!(cfg.snapshot_interval, 10_800);
 		assert_eq!(cfg.symlink_granularity_interval, 10_800);
+		assert!(cfg.enable_v1);
+		assert!(!cfg.bound_symlinks_to_scope);
+	}
+
+	#[test]
+	fn parses_enable_v1_and_bound_symlinks_booleans() {
+		for truthy in ["true", "TRUE", "True", "1"] {
+			let cfg = SnapshotConfig::from_lookup(lookup_map(&[
+				(ENV_ENABLE_V1, truthy),
+				(ENV_BOUND_SYMLINKS_TO_SCOPE, truthy),
+			]))
+			.unwrap();
+			assert!(cfg.enable_v1);
+			assert!(cfg.bound_symlinks_to_scope);
+		}
+		for falsy in ["false", "FALSE", "False", "0"] {
+			let cfg = SnapshotConfig::from_lookup(lookup_map(&[
+				(ENV_ENABLE_V1, falsy),
+				(ENV_BOUND_SYMLINKS_TO_SCOPE, falsy),
+			]))
+			.unwrap();
+			assert!(!cfg.enable_v1);
+			assert!(!cfg.bound_symlinks_to_scope);
+		}
+		for invalid in ["yes", "no", "2", ""] {
+			let err_v1 = SnapshotConfig::from_lookup(lookup_map(&[(ENV_ENABLE_V1, invalid)]))
+				.unwrap_err();
+			assert_eq!(
+				err_v1,
+				SnapshotConfigError::InvalidBool {
+					var: ENV_ENABLE_V1,
+					value: invalid.to_string(),
+				}
+			);
+			let err_bound =
+				SnapshotConfig::from_lookup(lookup_map(&[(ENV_BOUND_SYMLINKS_TO_SCOPE, invalid)]))
+					.unwrap_err();
+			assert_eq!(
+				err_bound,
+				SnapshotConfigError::InvalidBool {
+					var: ENV_BOUND_SYMLINKS_TO_SCOPE,
+					value: invalid.to_string(),
+				}
+			);
+		}
 	}
 
 	#[test]

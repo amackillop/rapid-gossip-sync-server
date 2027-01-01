@@ -139,9 +139,11 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 		log_info!(self.logger, "Starting Rapid Gossip Sync Server");
 		log_info!(
 			self.logger,
-			"Snapshot interval: {} seconds (symlink granularity: {} seconds)",
+			"Snapshot interval: {} seconds (symlink granularity: {} seconds, enable_v1: {}, bound_symlinks_to_scope: {})",
 			self.snapshot_config.snapshot_interval,
-			self.snapshot_config.symlink_granularity_interval
+			self.snapshot_config.symlink_granularity_interval,
+			self.snapshot_config.enable_v1,
+			self.snapshot_config.bound_symlinks_to_scope
 		);
 		snapshot::recover_interrupted_swap(&config::cache_path(), &self.logger);
 
