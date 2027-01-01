@@ -41,7 +41,8 @@ can be made by setting environment variables, whose usage is as follows:
 | RAPID_GOSSIP_SYNC_SERVER_DB_PASSWORD       | _None_              | Password to access Postgres                                                                                |
 | RAPID_GOSSIP_SYNC_SERVER_DB_NAME           | ln_graph_sync       | Name of the database to be used for gossip storage                                                         |
 | RAPID_GOSSIP_SYNC_SERVER_NETWORK           | mainnet             | Network to operate in. Possible values are mainnet, testnet, signet, regtest                               |
-| RAPID_GOSSIP_SYNC_SERVER_SNAPSHOT_INTERVAL | 10800               | The interval in seconds between snapshots                                                                  |
+| RAPID_GOSSIP_SYNC_SERVER_SNAPSHOT_INTERVAL            | 10800               | The interval in seconds between snapshots (must be a multiple of `RAPID_GOSSIP_SYNC_SERVER_SYMLINK_GRANULARITY_INTERVAL`) |
+| RAPID_GOSSIP_SYNC_SERVER_SYMLINK_GRANULARITY_INTERVAL | 10800               | The interval in seconds between generated timestamp symlinks (minimum `3600`)                                               |
 | BITCOIN_REST_DOMAIN                        | 127.0.0.1           | Domain of the [bitcoind REST server](https://github.com/bitcoin/bitcoin/blob/master/doc/REST-interface.md) |
 | BITCOIN_REST_PORT                          | 8332                | HTTP port of the bitcoind REST server                                                                      |
 | BITCOIN_REST_PATH                          | /rest/              | Path infix to access the bitcoind REST endpoints                                                           |

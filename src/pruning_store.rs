@@ -1730,5 +1730,26 @@ mod tests {
 			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d51, d51, &wide_scopes),
 			None
 		);
+
+		// Switching 1h (512h max scope) -> 3h (768h max scope) on day 25 keeps the 42-day drain intact.
+		let scopes_1h = [3_600, 512 * 3_600, u64::MAX];
+		let scopes_3h = [10_800, 768 * 3_600, u64::MAX];
+		let d25 = d0 + 25 * day as u32;
+		assert_eq!(
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d25, d25, &scopes_1h),
+			Some(i64::from(d0))
+		);
+		assert_eq!(
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d25, d25, &scopes_3h),
+			Some(i64::from(d0))
+		);
+		assert_eq!(
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d42, d42, &scopes_3h),
+			Some(i64::from(d0))
+		);
+		assert_eq!(
+			evaluate_legacy_v2_drain(false, Some(i64::from(d0)), false, false, d43, d43, &scopes_3h),
+			None
+		);
 	}
 }

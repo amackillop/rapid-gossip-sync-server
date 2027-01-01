@@ -155,8 +155,8 @@ fn should_snapshot_include_reminders<L: Deref>(last_sync_timestamp: u32, current
 	log_debug!(logger, "Current day index: {}", current_day);
 	log_debug!(logger, "Current hour: {}", current_hour);
 
-	// every 5th day at midnight
-	let is_reminder_hour = (current_hour % 24) == 0;
+	// Match 00:00-02:59 UTC every 5th day.
+	let is_reminder_hour = (current_hour % 24) < 3;
 	let is_reminder_day = (current_day % 5) == 0;
 
 	let snapshot_scope = current_timestamp.saturating_sub(last_sync_timestamp as u64);
@@ -813,5 +813,37 @@ pub(super) fn filter_delta_set<L: Deref>(delta_set: &mut DeltaSet, logger: L) wh
 	let new_length = delta_set.len();
 	if original_length != new_length {
 		log_info!(logger, "length modified!");
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use super::*;
+	use crate::types::tests::TestLogger;
+
+	#[test]
+	fn reminder_window_covers_three_hours_and_matches_three_hour_grid() {
+		let logger = Arc::new(TestLogger::with_id("reminder_window".to_string()));
+		let day_5k = 1_767_225_600u64 + 86_400; // day index 20_455, divisible by 5
+		assert_eq!((day_5k / 86_400) % 5, 0);
+
+		let one_hour_ago = (day_5k - 3_600) as u32;
+		assert!(should_snapshot_include_reminders(one_hour_ago, day_5k, &logger));
+		assert!(should_snapshot_include_reminders(day_5k as u32, day_5k + 3_600, &logger));
+		assert!(should_snapshot_include_reminders((day_5k + 3_600) as u32, day_5k + 7_200, &logger));
+		assert!(!should_snapshot_include_reminders((day_5k + 7_200) as u32, day_5k + 10_800, &logger));
+		assert!(!should_snapshot_include_reminders((day_5k + 86_400 - 3_600) as u32, day_5k + 86_400, &logger));
+
+		for hour in 0..24u64 {
+			let ts = day_5k + hour * 3_600;
+			let last = (ts - 3_600) as u32;
+			if hour % 3 == 0 {
+				assert_eq!(
+					should_snapshot_include_reminders(last, ts, &logger),
+					(ts / 3_600) % 24 == 0
+				);
+			}
+		}
 	}
 }

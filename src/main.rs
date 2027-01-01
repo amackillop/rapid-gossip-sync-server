@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use rapid_gossip_sync_server::RapidSyncProcessor;
 use rapid_gossip_sync_server::pruning::PruningConfig;
+use rapid_gossip_sync_server::snapshot_config::SnapshotConfig;
 use rapid_gossip_sync_server::types::RGSSLogger;
 
 #[tokio::main]
@@ -12,6 +13,13 @@ async fn main() {
 			std::process::exit(1);
 		}
 	};
+	let snapshot_config = match SnapshotConfig::from_env() {
+		Ok(config) => config,
+		Err(err) => {
+			eprintln!("Invalid snapshot configuration: {}", err);
+			std::process::exit(1);
+		}
+	};
 	let logger = Arc::new(RGSSLogger::new());
-	RapidSyncProcessor::with_pruning(logger, pruning_config).start_sync().await;
+	RapidSyncProcessor::with_config(logger, pruning_config, snapshot_config).start_sync().await;
 }

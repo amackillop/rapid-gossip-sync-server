@@ -27,7 +27,6 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 use tokio_postgres::{Client, NoTls};
 
-use crate::config::SYMLINK_GRANULARITY_INTERVAL;
 use crate::lookup::{
 	ChannelAnnouncementSource, DeltaSet, ManagedSnapshotView, NodeDeltaSet, NodeUpdateSource,
 };
@@ -35,6 +34,7 @@ use crate::persistence::GossipPersister;
 use crate::pruning::PruningConfig;
 use crate::serialization::{MutatedNodeProperties, NodeSerializationStrategy, SerializationSet, UpdateSerialization};
 use crate::snapshot::Snapshotter;
+use crate::snapshot_config::SnapshotConfig;
 use crate::types::{RGSSLogger, GossipMessage};
 
 mod downloader;
@@ -49,6 +49,7 @@ mod hex_utils;
 mod verifier;
 
 pub mod pruning;
+pub mod snapshot_config;
 pub mod types;
 
 #[cfg(test)]
@@ -64,6 +65,7 @@ pub struct RapidSyncProcessor<L: Deref> where L::Target: Logger {
 	network_graph: Arc<NetworkGraph<L>>,
 	logger: L,
 	pruning_config: PruningConfig,
+	snapshot_config: SnapshotConfig,
 }
 
 pub struct SerializedResponse {
@@ -85,13 +87,22 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 	pub fn new(logger: L) -> Self {
 		let pruning_config = PruningConfig::from_env()
 			.unwrap_or_else(|err| panic!("Invalid pruning configuration: {}", err));
-		Self::with_pruning(logger, pruning_config)
+		let snapshot_config = SnapshotConfig::from_env()
+			.unwrap_or_else(|err| panic!("Invalid snapshot configuration: {}", err));
+		Self::with_config(logger, pruning_config, snapshot_config)
 	}
 
-	pub fn with_pruning(logger: L, pruning_config: PruningConfig) -> Self {
+	pub fn with_config(
+		logger: L,
+		pruning_config: PruningConfig,
+		snapshot_config: SnapshotConfig,
+	) -> Self {
 		pruning_config
 			.validate()
 			.unwrap_or_else(|err| panic!("Invalid pruning configuration: {}", err));
+		snapshot_config
+			.validate()
+			.unwrap_or_else(|err| panic!("Invalid snapshot configuration: {}", err));
 		if !pruning_config.is_active() && !pruning_config.pinned_nodes.is_empty() {
 			log_warn!(
 				logger,
@@ -120,12 +131,18 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 			network_graph: arc_network_graph,
 			logger,
 			pruning_config,
+			snapshot_config,
 		}
 	}
 
 	pub async fn start_sync(&self) {
 		log_info!(self.logger, "Starting Rapid Gossip Sync Server");
-		log_info!(self.logger, "Snapshot interval: {} seconds", config::snapshot_generation_interval());
+		log_info!(
+			self.logger,
+			"Snapshot interval: {} seconds (symlink granularity: {} seconds)",
+			self.snapshot_config.snapshot_interval,
+			self.snapshot_config.symlink_granularity_interval
+		);
 		snapshot::recover_interrupted_swap(&config::cache_path(), &self.logger);
 
 		// means to indicate sync completion status within this module
@@ -205,10 +222,11 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 		}
 
 		// start the gossip snapshotting service
-		Snapshotter::with_pruning(
+		Snapshotter::with_config(
 			Arc::clone(&self.network_graph),
 			self.logger.clone(),
 			self.pruning_config.clone(),
+			self.snapshot_config,
 		)
 		.snapshot_gossip()
 		.await;
@@ -263,10 +281,10 @@ pub(crate) async fn connect_to_db() -> Client {
 ///
 /// In principle, this method could also be used to address another unfortunately all too common
 /// pitfall: requesting snapshots from intermediate timestamps, i. e. those that are not multiples
-/// of our granularity constant. Note that for that purpose, this method could be very dangerous,
+/// of the granularity parameter. Note that for that purpose, this method could be very dangerous,
 /// because if consumed, the `timestamp` value calculated here will overwrite the timestamp that
 /// the client previously had, which could result in duplicated or omitted gossip down the line.
-fn serialize_empty_blob(current_timestamp: u64, serialization_version: u8) -> Vec<u8> {
+fn serialize_empty_blob(current_timestamp: u64, serialization_version: u8, granularity_interval: u64) -> Vec<u8> {
 	let mut blob = GOSSIP_PREFIX.to_vec();
 	serialization_version.write(&mut blob).unwrap();
 
@@ -274,7 +292,7 @@ fn serialize_empty_blob(current_timestamp: u64, serialization_version: u8) -> Ve
 	let chain_hash = ChainHash::using_genesis_block(network);
 	chain_hash.write(&mut blob).unwrap();
 
-	let blob_timestamp = Snapshotter::<Arc<RGSSLogger>>::round_down_to_nearest_multiple(current_timestamp, SYMLINK_GRANULARITY_INTERVAL as u64) as u32;
+	let blob_timestamp = Snapshotter::<Arc<RGSSLogger>>::round_down_to_nearest_multiple(current_timestamp, granularity_interval) as u32;
 	blob_timestamp.write(&mut blob).unwrap();
 
 	if serialization_version >= 2 {
@@ -527,9 +545,13 @@ where
 	)
 }
 
-fn serialize_delta<L: Deref + Clone>(serialization_details: &SerializationSet, serialization_version: u8, logger: L) -> SerializedResponse where L::Target: Logger {
+fn serialize_delta<L: Deref + Clone>(
+	serialization_details: &SerializationSet,
+	serialization_version: u8,
+	snapshot_interval: u32,
+	logger: L,
+) -> SerializedResponse where L::Target: Logger {
 	let mut output: Vec<u8> = vec![];
-	let snapshot_interval = config::snapshot_generation_interval();
 
 	let mut node_id_set: HashSet<NodeId> = HashSet::new();
 	let mut node_id_indices: HashMap<NodeId, usize> = HashMap::new();

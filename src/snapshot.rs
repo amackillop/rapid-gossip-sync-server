@@ -19,6 +19,7 @@ use crate::pruning_store::{
 	self, ChurnEventRow, ChurnWindowTotals, PruningMetaRow, SnapshotBranch, SnapshotStats,
 	PRUNING_STATE_VERSION,
 };
+use crate::snapshot_config::SnapshotConfig;
 
 pub(crate) fn recover_interrupted_swap<L: Deref>(cache_path: &str, logger: &L)
 where
@@ -85,6 +86,7 @@ pub(crate) struct Snapshotter<L: Deref + Clone> where L::Target: Logger {
 	network_graph: Arc<NetworkGraph<L>>,
 	logger: L,
 	pruning_config: PruningConfig,
+	snapshot_config: SnapshotConfig,
 }
 
 impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
@@ -93,51 +95,54 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		Self::with_pruning(network_graph, logger, PruningConfig::unbounded())
 	}
 
+	#[cfg(test)]
 	pub fn with_pruning(
 		network_graph: Arc<NetworkGraph<L>>,
 		logger: L,
 		pruning_config: PruningConfig,
 	) -> Self {
-		Self { network_graph, logger, pruning_config }
+		Self::with_config(network_graph, logger, pruning_config, SnapshotConfig::default())
+	}
+
+	pub fn with_config(
+		network_graph: Arc<NetworkGraph<L>>,
+		logger: L,
+		pruning_config: PruningConfig,
+		snapshot_config: SnapshotConfig,
+	) -> Self {
+		Self { network_graph, logger, pruning_config, snapshot_config }
 	}
 
 	pub(crate) async fn snapshot_gossip(&self) {
 		log_info!(self.logger, "Initiating snapshotting service");
 
-		let snapshot_interval = config::snapshot_generation_interval() as u64;
-		let mut snapshot_scopes = vec![];
-		{ // double the coefficient until it reaches the maximum (limited) snapshot scope
-			let mut current_scope = snapshot_interval;
-			loop {
-				snapshot_scopes.push(current_scope);
-				if current_scope >= config::MAX_SNAPSHOT_SCOPE as u64 {
-					snapshot_scopes.push(u64::MAX);
-					break;
-				}
-
-				// double the current factor
-				current_scope <<= 1;
-			}
-		}
+		let snapshot_interval = self.snapshot_config.snapshot_interval as u64;
+		let granularity_interval = self.snapshot_config.symlink_granularity_interval as u64;
+		let snapshot_scopes =
+			compute_snapshot_scopes(snapshot_interval, config::MAX_SNAPSHOT_SCOPE as u64);
 
 		// this is gonna be a never-ending background job
 		loop {
-			self.generate_snapshots(config::SYMLINK_GRANULARITY_INTERVAL as u64, snapshot_interval, &snapshot_scopes, &cache_path(), None).await;
+			let reference_timestamp = self
+				.generate_snapshots(
+					granularity_interval,
+					snapshot_interval,
+					&snapshot_scopes,
+					&cache_path(),
+					None,
+				)
+				.await;
 
-			// constructing the snapshots may have taken a while
+			// No symlinks are emitted for timestamps > R; a mid-slot switch with granularity < interval can 404 until the next slot.
 			let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+			let sleep_secs =
+				next_snapshot_sleep_secs(reference_timestamp, current_time, snapshot_interval);
 
-			// NOTE: we're waiting until the next multiple of snapshot_interval
-			// however, if the symlink granularity is lower, then during that time, no intermediate
-			// symlinks will be generated. That should be ok, because any timestamps previously
-			// returned would already have generated symlinks, but this does have bug potential
-			let remainder = current_time % snapshot_interval;
-			let time_until_next_generation = snapshot_interval - remainder;
-
-			log_info!(self.logger, "Sleeping until next snapshot capture: {}s", time_until_next_generation);
-			// add in an extra five seconds to assure the rounding down works correctly
-			let sleep = tokio::time::sleep(Duration::from_secs(time_until_next_generation + 5));
-			sleep.await;
+			log_info!(self.logger, "Sleeping until next snapshot capture: {}s", sleep_secs);
+			if sleep_secs > 0 {
+				let sleep = tokio::time::sleep(Duration::from_secs(sleep_secs));
+				sleep.await;
+			}
 		}
 	}
 
@@ -148,9 +153,9 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		snapshot_scopes: &[u64],
 		cache_path: &str,
 		max_symlink_count: Option<u64>,
-	) {
+	) -> u64 {
 		let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-		let _ = self
+		let report = self
 			.generate_snapshots_inner(
 				granularity_interval,
 				snapshot_interval,
@@ -161,6 +166,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				None,
 			)
 			.await;
+		u64::from(report.reference_timestamp)
 	}
 
 	#[cfg(test)]
@@ -206,6 +212,8 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		recover_interrupted_swap(cache_path, &self.logger);
 
 		// 1. get the current timestamp
+		let snapshot_interval_u32 =
+			u32::try_from(snapshot_interval).expect("snapshot_interval must fit in u32");
 		let reference_timestamp = Self::round_down_to_nearest_multiple(now_secs, snapshot_interval);
 		let reference_timestamp_u32 = reference_timestamp as u32;
 		log_info!(self.logger, "Capturing snapshots at {} for: {}", now_secs, reference_timestamp);
@@ -300,6 +308,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						&pending_snapshot_directory,
 						&snapshot_sync_timestamps,
 						reference_timestamp,
+						snapshot_interval_u32,
 						now_secs,
 					)
 					.await;
@@ -374,6 +383,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 							&pending_snapshot_directory,
 							&snapshot_sync_timestamps,
 							reference_timestamp,
+							snapshot_interval_u32,
 							now_secs,
 						)
 						.await;
@@ -545,6 +555,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 							&pending_snapshot_directory,
 							&snapshot_sync_timestamps,
 							reference_timestamp,
+							snapshot_interval_u32,
 							now_secs,
 							&managed_view,
 						)
@@ -694,6 +705,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 							&pending_snapshot_directory,
 							&snapshot_sync_timestamps,
 							reference_timestamp,
+							snapshot_interval_u32,
 							now_secs,
 							&managed_view,
 						)
@@ -912,6 +924,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		pending_snapshot_directory: &str,
 		snapshot_sync_timestamps: &[(u64, u64)],
 		reference_timestamp: u64,
+		snapshot_interval: u32,
 		now_secs: u64,
 	) -> (HashMap<u64, String>, FullSnapshotCounts) {
 		let mut snapshot_filenames_by_scope = HashMap::with_capacity(snapshot_sync_timestamps.len());
@@ -942,8 +955,10 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				}
 				full_counts.nodes = nodes.len();
 			}
-			let snapshot_v1 = super::serialize_delta(&delta, 1, self.logger.clone());
-			let snapshot_v2 = super::serialize_delta(&delta, 2, self.logger.clone());
+			let snapshot_v1 =
+				super::serialize_delta(&delta, 1, snapshot_interval, self.logger.clone());
+			let snapshot_v2 =
+				super::serialize_delta(&delta, 2, snapshot_interval, self.logger.clone());
 
 			let snapshot_filename = format!(
 				"snapshot__calculated-at:{}__range:{}-scope__previous-sync:{}.lngossip",
@@ -976,6 +991,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		pending_snapshot_directory: &str,
 		snapshot_sync_timestamps: &[(u64, u64)],
 		reference_timestamp: u64,
+		snapshot_interval: u32,
 		now_secs: u64,
 		managed_view: &ManagedSnapshotView,
 	) -> HashMap<u64, String> {
@@ -996,8 +1012,12 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				managed_view,
 				self.logger.clone(),
 				|pruned_delta| {
-					let pruned_v2 =
-						super::serialize_delta(&pruned_delta, 2, logger_for_pruned.clone());
+					let pruned_v2 = super::serialize_delta(
+						&pruned_delta,
+						2,
+						snapshot_interval,
+						logger_for_pruned.clone(),
+					);
 					let snapshot_path_v2_pruned =
 						format!("{}/v2/pruned/{}", pending_snapshot_directory, snapshot_filename);
 					log_info!(
@@ -1016,8 +1036,18 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			)
 			.await;
 
-			let snapshot_v1 = super::serialize_delta(&unpruned_delta, 1, self.logger.clone());
-			let snapshot_v2 = super::serialize_delta(&unpruned_delta, 2, self.logger.clone());
+			let snapshot_v1 = super::serialize_delta(
+				&unpruned_delta,
+				1,
+				snapshot_interval,
+				self.logger.clone(),
+			);
+			let snapshot_v2 = super::serialize_delta(
+				&unpruned_delta,
+				2,
+				snapshot_interval,
+				self.logger.clone(),
+			);
 			let snapshot_path_v1 = format!("{}/{}", pending_snapshot_directory, snapshot_filename);
 			let snapshot_path_v2 = format!("{}/v2/{}", pending_snapshot_directory, snapshot_filename);
 			log_info!(
@@ -1090,8 +1120,10 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		{
 			// create dummy snapshots and symlinks for every active suffix
 			let dummy_filename = "empty_delta.lngossip";
-			let dummy_snapshot_v1 = super::serialize_empty_blob(reference_timestamp, 1);
-			let dummy_snapshot_v2 = super::serialize_empty_blob(reference_timestamp, 2);
+			let dummy_snapshot_v1 =
+				super::serialize_empty_blob(reference_timestamp, 1, granularity_interval);
+			let dummy_snapshot_v2 =
+				super::serialize_empty_blob(reference_timestamp, 2, granularity_interval);
 
 			// The timestamp written into every snapshot header must exist for
 			// every published variant so immediate post-sync polls return 200.
@@ -1263,6 +1295,36 @@ struct GraphChannelSnapshot {
 	node_two: NodeId,
 	dir0_enabled: bool,
 	dir1_enabled: bool,
+}
+
+fn compute_snapshot_scopes(snapshot_interval: u64, max_snapshot_scope: u64) -> Vec<u64> {
+	let mut snapshot_scopes = Vec::new();
+	let mut current_scope = snapshot_interval;
+	loop {
+		snapshot_scopes.push(current_scope);
+		if current_scope >= max_snapshot_scope {
+			snapshot_scopes.push(u64::MAX);
+			break;
+		}
+		current_scope = current_scope.saturating_mul(2);
+	}
+	snapshot_scopes
+}
+
+fn next_snapshot_sleep_secs(
+	reference_timestamp: u64,
+	current_time: u64,
+	snapshot_interval: u64,
+) -> u64 {
+	// Keep a 5-second margin past the slot boundary so rounding lands on the new slot.
+	const BOUNDARY_MARGIN_SECS: u64 = 5;
+	let current_slot = current_time - (current_time % snapshot_interval);
+	if current_slot > reference_timestamp {
+		BOUNDARY_MARGIN_SECS.saturating_sub(current_time - current_slot)
+	} else {
+		let remainder = current_time % snapshot_interval;
+		(snapshot_interval - remainder).saturating_add(BOUNDARY_MARGIN_SECS)
+	}
 }
 
 #[cfg(test)]
@@ -1498,5 +1560,45 @@ mod tests {
 		assert!(!Path::new(&pending_sym).exists());
 		assert!(!Path::new(&old_snap).exists());
 		assert!(!Path::new(&old_sym).exists());
+	}
+
+	#[test]
+	fn compute_snapshot_scopes_for_hourly_three_hourly_and_wide_intervals() {
+		let hourly = compute_snapshot_scopes(3_600, config::MAX_SNAPSHOT_SCOPE as u64);
+		assert_eq!(
+			hourly,
+			vec![
+				3_600,
+				7_200,
+				14_400,
+				28_800,
+				57_600,
+				115_200,
+				230_400,
+				460_800,
+				921_600,
+				1_843_200,
+				u64::MAX,
+			]
+		);
+		assert_eq!(hourly.len(), 11);
+		assert_eq!(hourly[hourly.len() - 2], 512 * 3_600);
+
+		let three_hourly = compute_snapshot_scopes(10_800, config::MAX_SNAPSHOT_SCOPE as u64);
+		assert_eq!(three_hourly.len(), 10);
+		assert_eq!(three_hourly[three_hourly.len() - 2], 768 * 3_600);
+
+		let huge = compute_snapshot_scopes(u32::MAX as u64, config::MAX_SNAPSHOT_SCOPE as u64);
+		assert_eq!(huge, vec![u32::MAX as u64, u64::MAX]);
+	}
+
+	#[test]
+	fn next_snapshot_sleep_secs_does_not_skip_crossed_slot() {
+		assert_eq!(next_snapshot_sleep_secs(3_600, 3_660, 3_600), 3_545);
+		assert_eq!(next_snapshot_sleep_secs(3_600, 7_200, 3_600), 5);
+		assert_eq!(next_snapshot_sleep_secs(3_600, 7_202, 3_600), 3);
+		assert_eq!(next_snapshot_sleep_secs(3_600, 7_205, 3_600), 0);
+		assert_eq!(next_snapshot_sleep_secs(3_600, 7_260, 3_600), 0);
+		assert_eq!(next_snapshot_sleep_secs(7_200, 3_660, 3_600), 3_545);
 	}
 }

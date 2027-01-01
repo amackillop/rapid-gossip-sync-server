@@ -16,7 +16,7 @@ use lightning::routing::gossip::{NetworkGraph, NodeAlias, NodeId};
 use lightning::types::features::{ChannelFeatures, NodeFeatures};
 use lightning::util::ser::Writeable;
 use lightning_rapid_gossip_sync::RapidGossipSync;
-use crate::{calculate_delta, config, serialize_delta, serialize_empty_blob};
+use crate::{calculate_delta, config, serialize_delta, serialize_empty_blob, snapshot_config};
 use crate::persistence::GossipPersister;
 use crate::snapshot::Snapshotter;
 use crate::types::{GossipMessage, tests::TestLogger};
@@ -227,12 +227,30 @@ async fn test_persistence_runtime() {
 fn test_no_op() {
 	let logger = Arc::new(TestLogger::with_id("test_no_op".to_string()));
 	for serialization_version in 1..3 {
-		let serialization = serialize_empty_blob(current_time() as u64, serialization_version);
+		for granularity in [3_600u64, 10_800u64] {
+			let serialization =
+				serialize_empty_blob(current_time() as u64, serialization_version, granularity);
 
-		let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
-		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
-		rgs.update_network_graph(&serialization).unwrap();
+			let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
+			let rgs = RapidGossipSync::new(&client_graph, logger.clone());
+			rgs.update_network_graph(&serialization).unwrap();
+		}
 	}
+}
+
+#[test]
+fn test_serialize_empty_blob_uses_explicit_granularity() {
+	let one_am_utc = TEST_BASE_TS + 3_600;
+	let v2_hourly = serialize_empty_blob(one_am_utc, 2, 3_600);
+	assert_eq!(v2_hourly.len(), 53);
+	assert_eq!(wire_header_timestamp(&v2_hourly), one_am_utc as u32);
+
+	let v2_three_hourly = serialize_empty_blob(one_am_utc, 2, 10_800);
+	assert_eq!(v2_three_hourly.len(), 53);
+	assert_eq!(wire_header_timestamp(&v2_three_hourly), TEST_BASE_TS as u32);
+
+	let v1_hourly = serialize_empty_blob(one_am_utc, 1, 3_600);
+	assert_eq!(wire_header_timestamp(&v1_hourly), one_am_utc as u32);
 }
 
 #[tokio::test]
@@ -263,7 +281,7 @@ async fn test_trivial_setup() {
 	}
 
 	let delta = calculate_delta(&network_graph, 0, None, logger.clone()).await;
-	let serialization = serialize_delta(&delta, 1, logger.clone());
+	let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 	logger.assert_log_contains("rapid_gossip_sync_server", "announcement channel count: 1", 1);
 	clean_test_db().await;
 
@@ -279,12 +297,12 @@ async fn test_trivial_setup() {
 	let update_result = rgs.update_network_graph(&serialization.data).unwrap();
 	println!("update result: {}", update_result);
 	// the update result must be a multiple of our snapshot granularity
-	assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+	assert_eq!(update_result % snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, 0);
 	assert!(update_result < timestamp);
 
 	let timestamp_delta = timestamp - update_result;
 	println!("timestamp delta: {}", timestamp_delta);
-	assert!(timestamp_delta < config::snapshot_generation_interval());
+	assert!(timestamp_delta < snapshot_config::DEFAULT_SNAPSHOT_INTERVAL);
 
 	let readonly_graph = client_graph.read_only();
 	let channels = readonly_graph.channels();
@@ -456,7 +474,7 @@ async fn test_node_announcement_delta_detection() {
 	}
 
 	let delta = calculate_delta(&network_graph, timestamp - 5, None, logger.clone()).await;
-	let serialization = serialize_delta(&delta, 2, logger.clone());
+	let serialization = serialize_delta(&delta, 2, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 	clean_test_db().await;
 
 	// All channel updates completed prior to the last sync timestamp, so none are included.
@@ -508,7 +526,7 @@ async fn test_unidirectional_intermediate_update_consideration() {
 	let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 
 	let delta = calculate_delta(&network_graph, timestamp + 1, None, logger.clone()).await;
-	let serialization = serialize_delta(&delta, 1, logger.clone());
+	let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 
 	logger.assert_log_contains("rapid_gossip_sync_server::lookup", "Fetched 1 update rows of the first update in a new direction", 1);
 	logger.assert_log_contains("rapid_gossip_sync_server::lookup", "Fetched + processed 1 reference rows", 1);
@@ -575,7 +593,7 @@ async fn test_bidirectional_intermediate_update_consideration() {
 	assert_eq!(channel_count, 1);
 
 	let delta = calculate_delta(&network_graph, timestamp + 1, None, logger.clone()).await;
-	let serialization = serialize_delta(&delta, 1, logger.clone());
+	let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 
 	logger.assert_log_contains("rapid_gossip_sync_server::lookup", "Fetched 0 update rows of the first update in a new direction", 1);
 	logger.assert_log_contains("rapid_gossip_sync_server::lookup", "Fetched + processed 2 reference rows", 1);
@@ -658,7 +676,7 @@ async fn test_channel_reminders() {
 	assert_eq!(channel_count, 2);
 
 	let delta = calculate_delta(&network_graph, timestamp - channel_reminder_delta + 15, None, logger.clone()).await;
-	let serialization = serialize_delta(&delta, 1, logger.clone());
+	let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 
 	logger.assert_log_contains("rapid_gossip_sync_server::lookup", "Fetched 0 update rows of the first update in a new direction", 1);
 	logger.assert_log_contains("rapid_gossip_sync_server::lookup", "Fetched 4 update rows of the latest update in the less recently updated direction", 1);
@@ -726,7 +744,7 @@ async fn test_full_snapshot_recency() {
 
 	{ // sync after initial seed
 		let delta = calculate_delta(&network_graph, 0, None, logger.clone()).await;
-		let serialization = serialize_delta(&delta, 1, logger.clone());
+		let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 		logger.assert_log_contains("rapid_gossip_sync_server", "announcement channel count: 1", 1);
 
 		let channel_count = network_graph.read_only().channels().len();
@@ -739,7 +757,7 @@ async fn test_full_snapshot_recency() {
 		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 		let update_result = rgs.update_network_graph(&serialization.data).unwrap();
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, 0);
 		assert!(update_result < timestamp);
 
 		let readonly_graph = client_graph.read_only();
@@ -805,7 +823,7 @@ async fn test_full_snapshot_recency_with_wrong_seen_order() {
 
 	{ // sync after initial seed
 		let delta = calculate_delta(&network_graph, 0, None, logger.clone()).await;
-		let serialization = serialize_delta(&delta, 1, logger.clone());
+		let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 		logger.assert_log_contains("rapid_gossip_sync_server", "announcement channel count: 1", 1);
 
 		let channel_count = network_graph.read_only().channels().len();
@@ -818,7 +836,7 @@ async fn test_full_snapshot_recency_with_wrong_seen_order() {
 		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 		let update_result = rgs.update_network_graph(&serialization.data).unwrap();
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, 0);
 		assert!(update_result < timestamp);
 
 		let readonly_graph = client_graph.read_only();
@@ -883,7 +901,7 @@ async fn test_full_snapshot_recency_with_wrong_propagation_order() {
 
 	{ // sync after initial seed
 		let delta = calculate_delta(&network_graph, 0, None, logger.clone()).await;
-		let serialization = serialize_delta(&delta, 1, logger.clone());
+		let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 		logger.assert_log_contains("rapid_gossip_sync_server", "announcement channel count: 1", 1);
 
 		let channel_count = network_graph.read_only().channels().len();
@@ -896,7 +914,7 @@ async fn test_full_snapshot_recency_with_wrong_propagation_order() {
 		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 		let update_result = rgs.update_network_graph(&serialization.data).unwrap();
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, 0);
 		assert!(update_result < timestamp);
 
 		let readonly_graph = client_graph.read_only();
@@ -982,7 +1000,7 @@ async fn test_full_snapshot_mutiny_scenario() {
 			{
 				let update = generate_update(short_channel_id, false, 1694794765 + timestamp_offset, 0, 0, 0, 0, 200);
 				network_graph.update_channel_unsigned(&update.contents).unwrap();
-				receiver.send(GossipMessage::ChannelUpdate(update, Some(1695909301 + 2 * config::SYMLINK_GRANULARITY_INTERVAL + timestamp_offset))).await.unwrap();
+				receiver.send(GossipMessage::ChannelUpdate(update, Some(1695909301 + 2 * snapshot_config::DEFAULT_SYMLINK_GRANULARITY_INTERVAL + timestamp_offset))).await.unwrap();
 			}
 			{
 				let update = generate_update(short_channel_id, false, 1695909301 + timestamp_offset, 0, 0, 0, 0, 130);
@@ -1015,7 +1033,7 @@ async fn test_full_snapshot_mutiny_scenario() {
 
 	{ // sync after initial seed
 		let delta = calculate_delta(&network_graph, 0, None, logger.clone()).await;
-		let serialization = serialize_delta(&delta, 1, logger.clone());
+		let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 		logger.assert_log_contains("rapid_gossip_sync_server", "announcement channel count: 1", 1);
 
 		let channel_count = network_graph.read_only().channels().len();
@@ -1029,12 +1047,12 @@ async fn test_full_snapshot_mutiny_scenario() {
 		let update_result = rgs.update_network_graph(&serialization.data).unwrap();
 		println!("update result: {}", update_result);
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, 0);
 		assert!(update_result < timestamp);
 
 		let timestamp_delta = timestamp - update_result;
 		println!("timestamp delta: {}", timestamp_delta);
-		assert!(timestamp_delta < config::snapshot_generation_interval());
+		assert!(timestamp_delta < snapshot_config::DEFAULT_SNAPSHOT_INTERVAL);
 
 		let readonly_graph = client_graph.read_only();
 		let channels = readonly_graph.channels();
@@ -1127,7 +1145,7 @@ async fn test_full_snapshot_interlaced_channel_timestamps() {
 
 	{ // sync after initial seed
 		let delta = calculate_delta(&network_graph, 0, None, logger.clone()).await;
-		let serialization = serialize_delta(&delta, 1, logger.clone());
+		let serialization = serialize_delta(&delta, 1, snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, logger.clone());
 		logger.assert_log_contains("rapid_gossip_sync_server", "announcement channel count: 2", 1);
 
 		let channel_count = network_graph.read_only().channels().len();
@@ -1140,7 +1158,7 @@ async fn test_full_snapshot_interlaced_channel_timestamps() {
 		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 		let update_result = rgs.update_network_graph(&serialization.data).unwrap();
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % snapshot_config::DEFAULT_SNAPSHOT_INTERVAL, 0);
 		assert!(update_result < timestamp);
 
 		let readonly_graph = client_graph.read_only();
@@ -1203,7 +1221,7 @@ async fn test_full_snapshot_persistence() {
 
 	// generate snapshots
 	{
-		snapshotter.generate_snapshots(20, 5, &[5, u64::MAX], &cache_path, Some(10)).await;
+		snapshotter.generate_snapshots(5, 5, &[5, u64::MAX], &cache_path, Some(10)).await;
 
 		let symlinked_data = fs::read(&symlink_path).unwrap();
 		let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
@@ -1211,7 +1229,7 @@ async fn test_full_snapshot_persistence() {
 		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 		let update_result = rgs.update_network_graph(&symlinked_data).unwrap();
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % 5, 0);
 
 		// v2 clients request this generation's reference timestamp next.
 		// That symlink used to be v1-only, so the follow-up sync was HTTP 404.
@@ -1230,7 +1248,7 @@ async fn test_full_snapshot_persistence() {
 		let v2_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
 		let v2_rgs = RapidGossipSync::new(&v2_graph, logger.clone());
 		let applied = v2_rgs.update_network_graph(&v2_empty).unwrap();
-		assert_eq!(applied % config::snapshot_generation_interval(), 0);
+		assert_eq!(applied % 5, 0);
 		assert!(v2_graph.read_only().channels().is_empty());
 
 		let readonly_graph = client_graph.read_only();
@@ -1264,7 +1282,7 @@ async fn test_full_snapshot_persistence() {
 
 	// regenerate snapshots
 	{
-		snapshotter.generate_snapshots(20, 5, &[5, u64::MAX], &cache_path, Some(10)).await;
+		snapshotter.generate_snapshots(5, 5, &[5, u64::MAX], &cache_path, Some(10)).await;
 
 		let symlinked_data = fs::read(&symlink_path).unwrap();
 		let client_graph = NetworkGraph::new(Network::Bitcoin, logger.clone());
@@ -1272,7 +1290,7 @@ async fn test_full_snapshot_persistence() {
 		let rgs = RapidGossipSync::new(&client_graph, logger.clone());
 		let update_result = rgs.update_network_graph(&symlinked_data).unwrap();
 		// the update result must be a multiple of our snapshot granularity
-		assert_eq!(update_result % config::snapshot_generation_interval(), 0);
+		assert_eq!(update_result % 5, 0);
 
 		let readonly_graph = client_graph.read_only();
 		let channels = readonly_graph.channels();
@@ -1291,7 +1309,8 @@ async fn test_full_snapshot_persistence() {
 }
 
 const TEST_BASE_TS: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z (multiple of 10_800 and 86_400)
-const SLOT_3H: u64 = config::SYMLINK_GRANULARITY_INTERVAL as u64;
+const SLOT_1H: u64 = snapshot_config::MIN_SYMLINK_GRANULARITY_INTERVAL as u64;
+const SLOT_3H: u64 = snapshot_config::DEFAULT_SYMLINK_GRANULARITY_INTERVAL as u64;
 
 fn test_secret_key(seed: u64) -> SecretKey {
 	let mut bytes = [0u8; 32];
@@ -3682,7 +3701,11 @@ async fn test_pruning_summary_and_warning_logs() {
 	// Startup WARN when pinned_nodes is set while pruning is inactive.
 	let mut inactive_pinned = crate::pruning::PruningConfig::unbounded();
 	inactive_pinned.pinned_nodes.insert(test_node_id(99));
-	let _processor = crate::RapidSyncProcessor::with_pruning(logger.clone(), inactive_pinned);
+	let _processor = crate::RapidSyncProcessor::with_config(
+		logger.clone(),
+		inactive_pinned,
+		snapshot_config::SnapshotConfig::default(),
+	);
 	logger.assert_log_contains(
 		"rapid_gossip_sync_server",
 		"RAPID_GOSSIP_SYNC_SERVER_PRUNE_PINNED_NODES specifies 1 node(s), but snapshot pruning is inactive",
@@ -3780,6 +3803,200 @@ async fn test_pruning_summary_and_warning_logs() {
 		"Induced pinned channels (2) exceed max_channels (1); truncated to 1 to enforce hard cap",
 		1,
 	);
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_hourly_upgrade_from_3h_clean_and_forward_gap_reentry() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r0 = TEST_BASE_TS;
+	let r1 = r0 + SLOT_1H;
+	let r2 = r0 + 2 * SLOT_1H;
+	let r3 = r0 + 3 * SLOT_1H;
+	let r4 = r0 + 4 * SLOT_1H;
+	let t_seed = (r0 - 600) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1501, 1, 2, 5_000_000, t_seed, t_seed, 10, 11).await;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1502, 3, 4, 1_000_000, t_seed, t_seed, 20, 21).await;
+
+	let pruning_cfg = crate::pruning::PruningConfig {
+		max_channels: Some(1),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snapshotter = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), pruning_cfg.clone());
+	let scopes_3h = [SLOT_3H, 2 * SLOT_3H, u64::MAX];
+	let scopes_1h = [SLOT_1H, 2 * SLOT_1H, 4 * SLOT_1H, u64::MAX];
+
+	// Subcase A: upgrading 3h (00:00) -> 1h (01:00) is clean with zero forward gap.
+	let cache_a = format!("{}/clean", cache_sanitizer.cache_path());
+	let rep_0 = snapshotter
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes_3h, &cache_a, Some(10), r0)
+		.await;
+	assert_eq!(rep_0.reference_timestamp, r0 as u32);
+	let rep_1 = snapshotter
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes_1h, &cache_a, Some(10), r1)
+		.await;
+	assert_eq!(rep_1.reference_timestamp, r1 as u32);
+	assert!(!rep_1.forward_gap);
+	assert!(!rep_1.backward_step);
+	assert!(!rep_1.force_restamp_all);
+
+	clean_test_db().await;
+
+	// Subcase B: upgrading 3h (00:00) -> 1h (02:00) triggers forward_gap restamp and 2-cycle re-entry.
+	let network_graph_b = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+	let snapshotter_b =
+		Snapshotter::with_pruning(network_graph_b.clone(), logger.clone(), pruning_cfg);
+	seed_channel_with_updates(&network_graph_b, logger.clone(), 1501, 1, 2, 5_000_000, t_seed, t_seed, 10, 11).await;
+	seed_channel_with_updates(&network_graph_b, logger.clone(), 1502, 3, 4, 1_000_000, t_seed, t_seed, 20, 21).await;
+	let cache_b = format!("{}/gap", cache_sanitizer.cache_path());
+	snapshotter_b
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes_3h, &cache_b, Some(10), r0)
+		.await;
+	let rep_gap = snapshotter_b
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes_1h, &cache_b, Some(10), r2)
+		.await;
+	assert!(rep_gap.forward_gap);
+	assert!(!rep_gap.backward_step);
+	assert!(rep_gap.force_restamp_all);
+	assert_eq!(rep_gap.stats.entered_channels, 0);
+
+	// Client synced at 00:00 gets full pruned re-entry at 02:00.
+	let pruned_from_00 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_b, r0)).unwrap();
+	let summary_00 = v2_wire_summary(&pruned_from_00);
+	assert_eq!(summary_00.announcement_count, 1);
+
+	// Next hourly cycle (03:00): channel_entered_at (02:00) >= last_sync (02:00) forces one more re-entry.
+	let rep_3 = snapshotter_b
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes_1h, &cache_b, Some(10), r3)
+		.await;
+	assert!(!rep_3.forward_gap);
+	assert!(!rep_3.force_restamp_all);
+	let pruned_from_02 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_b, r2)).unwrap();
+	let summary_02 = v2_wire_summary(&pruned_from_02);
+	assert_eq!(summary_02.announcement_count, 1);
+
+	// Cycle 04:00: client synced at 03:00 gets an empty incremental delta.
+	let rep_4 = snapshotter_b
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes_1h, &cache_b, Some(10), r4)
+		.await;
+	assert!(!rep_4.forward_gap);
+	assert!(!rep_4.force_restamp_all);
+	let pruned_from_03 = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache_b, r3)).unwrap();
+	let summary_03 = v2_wire_summary(&pruned_from_03);
+	assert_eq!(summary_03.announcement_count, 0);
+	assert_eq!(summary_03.update_count, 0);
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_mid_slot_switch_1h_to_3h_backward_step_and_symlink_recovery() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let r0 = TEST_BASE_TS;
+	let r1 = r0 + SLOT_1H;
+	let r3 = r0 + SLOT_3H;
+	let t_seed = (r0 - 600) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1601, 1, 2, 5_000_000, t_seed, t_seed, 10, 11).await;
+
+	let cache_path = cache_sanitizer.cache_path();
+	let client = crate::connect_to_db().await;
+	seed_legacy_v1_pruning_state(
+		&client,
+		&cache_path,
+		r0,
+		r0,
+		77_777,
+		&[1601],
+		&[(test_node_id(1), None), (test_node_id(2), None)],
+	)
+	.await;
+
+	let pruning_cfg = crate::pruning::PruningConfig {
+		max_channels: Some(1),
+		..crate::pruning::PruningConfig::unbounded()
+	};
+	let snapshotter = Snapshotter::with_pruning(network_graph.clone(), logger.clone(), pruning_cfg);
+	let scopes_1h = [SLOT_1H, 2 * SLOT_1H, 4 * SLOT_1H, u64::MAX];
+	let scopes_3h = [SLOT_3H, 2 * SLOT_3H, u64::MAX];
+
+	// Publish at 01:00 on the hourly grid; legacy drain anchors at 01:00.
+	let rep_01 = snapshotter
+		.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes_1h, &cache_path, Some(10), r1)
+		.await;
+	assert_eq!(rep_01.reference_timestamp, r1 as u32);
+	assert_eq!(rep_01.stats.legacy_v2_drain_at, Some(r1 as i64));
+
+	// Switch to 3h interval at 01:30 while keeping 1h granularity -> R = 00:00 (backward step).
+	let rep_back = snapshotter
+		.generate_snapshots_at(SLOT_1H, SLOT_3H, &scopes_3h, &cache_path, Some(10), r1 + 1_800)
+		.await;
+	assert_eq!(rep_back.reference_timestamp, r0 as u32);
+	assert!(rep_back.backward_step);
+	assert!(rep_back.force_restamp_all);
+	assert_eq!(rep_back.max_published_reference, r1 as i64);
+	assert_eq!(rep_back.stats.legacy_v2_drain_at, Some(r1 as i64));
+	assert!(!std::path::Path::new(&format!("{}/symlinks/v2/{}.bin", cache_path, r1)).exists());
+
+	// At 03:00 on the 3h grid with 1h granularity, 01:00.bin reappears pointing to the 10800s scope.
+	let rep_03 = snapshotter
+		.generate_snapshots_at(SLOT_1H, SLOT_3H, &scopes_3h, &cache_path, Some(10), r3)
+		.await;
+	assert_eq!(rep_03.reference_timestamp, r3 as u32);
+	let link_01 = fs::read_link(format!("{}/symlinks/v2/{}.bin", cache_path, r1))
+		.unwrap()
+		.to_string_lossy()
+		.into_owned();
+	assert!(
+		link_01.ends_with(&format!(
+			"snapshot__calculated-at:{}__range:10800-scope__previous-sync:{}.lngossip",
+			r3, r0
+		)),
+		"unexpected 01:00.bin link target: {}",
+		link_01
+	);
+
+	clean_test_db().await;
+}
+
+#[tokio::test]
+async fn test_day_5k_reminder_window_at_hourly_interval() {
+	let schema_sanitizer = SchemaSanitizer::new();
+	let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+	let logger = Arc::new(TestLogger::new());
+	let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+	let day_5k = TEST_BASE_TS + 86_400; // day index 20_455, divisible by 5
+	assert_eq!((day_5k / 86_400) % 5, 0);
+	let stale_ts = (day_5k - 7 * 86_400) as u32;
+	seed_channel_with_updates(&network_graph, logger.clone(), 1701, 1, 2, 2_000_000, stale_ts, stale_ts, 10, 11).await;
+
+	let snapshotter = Snapshotter::new(network_graph.clone(), logger.clone());
+	let cache_path = cache_sanitizer.cache_path();
+	let scopes = [SLOT_1H, u64::MAX];
+
+	for hour in 0..=3u64 {
+		let ts = day_5k + hour * SLOT_1H;
+		snapshotter
+			.generate_snapshots_at(SLOT_1H, SLOT_1H, &scopes, &cache_path, Some(10), ts)
+			.await;
+		let blob = fs::read(format!("{}/symlinks/v2/{}.bin", cache_path, ts - SLOT_1H)).unwrap();
+		let summary = v2_wire_summary(&blob);
+		if hour < 3 {
+			assert_eq!(summary.update_count, 2, "expected reminders at {:02}:00 UTC", hour);
+		} else {
+			assert_eq!(summary.announcement_count, 0, "unexpected announcement at {:02}:00 UTC", hour);
+			assert_eq!(summary.update_count, 0, "unexpected reminder at {:02}:00 UTC", hour);
+		}
+	}
 
 	clean_test_db().await;
 }
