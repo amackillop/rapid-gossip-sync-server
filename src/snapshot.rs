@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Deref;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lightning::{log_info, log_warn};
@@ -18,6 +19,56 @@ use crate::pruning_store::{
 	self, ChurnEventRow, ChurnWindowTotals, DrainDecision, PruningMetaRow, SnapshotBranch,
 	SnapshotStats, PRUNING_STATE_VERSION,
 };
+
+pub(crate) fn recover_interrupted_swap<L: Deref>(cache_path: &str, logger: &L)
+where
+	L::Target: Logger,
+{
+	let finalized_snapshots = format!("{}/snapshots", cache_path);
+	let finalized_symlinks = format!("{}/symlinks", cache_path);
+	let pending_snapshots = format!("{}/snapshots_pending", cache_path);
+	let pending_symlinks = format!("{}/symlinks_pending", cache_path);
+	let old_snapshots = format!("{}/snapshots_old", cache_path);
+	let old_symlinks = format!("{}/symlinks_old", cache_path);
+
+	// Roll forward when snapshots already moved into place and symlinks_pending remains;
+	// requiring snapshots_pending absent separates this from a crash mid-rollback.
+	if Path::new(&finalized_snapshots).exists()
+		&& !Path::new(&pending_snapshots).exists()
+		&& !Path::new(&finalized_symlinks).exists()
+		&& Path::new(&pending_symlinks).exists()
+	{
+		fs::rename(&pending_symlinks, &finalized_symlinks).unwrap_or_else(|err| {
+			panic!(
+				"Failed to roll forward interrupted symlink directory swap ({} -> {}): {}",
+				pending_symlinks, finalized_symlinks, err
+			)
+		});
+		log_warn!(
+			logger,
+			"Recovered interrupted swap by rolling forward {} -> {}",
+			pending_symlinks,
+			finalized_symlinks
+		);
+		return;
+	}
+
+	let pairs = [
+		(finalized_snapshots, old_snapshots),
+		(finalized_symlinks, old_symlinks),
+	];
+	for (finalized, old) in pairs {
+		if !Path::new(&finalized).exists() && Path::new(&old).exists() {
+			fs::rename(&old, &finalized).unwrap_or_else(|err| {
+				panic!(
+					"Failed to recover interrupted snapshot directory swap ({} -> {}): {}",
+					old, finalized, err
+				)
+			});
+			log_warn!(logger, "Recovered interrupted swap by restoring {} -> {}", old, finalized);
+		}
+	}
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotCycleReport {
@@ -148,7 +199,11 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		let pending_symlink_directory = format!("{}/symlinks_pending", cache_path);
 		let finalized_snapshot_directory = format!("{}/snapshots", cache_path);
 		let finalized_symlink_directory = format!("{}/symlinks", cache_path);
+		let old_snapshot_directory = format!("{}/snapshots_old", cache_path);
+		let old_symlink_directory = format!("{}/symlinks_old", cache_path);
 		let relative_symlink_to_snapshot_path = "../snapshots";
+
+		recover_interrupted_swap(cache_path, &self.logger);
 
 		// 1. get the current timestamp
 		let reference_timestamp = Self::round_down_to_nearest_multiple(now_secs, snapshot_interval);
@@ -203,18 +258,22 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		// The snapshots, unlike dynamic updates, should account for all intermediate
 		// channel updates
 
-		// purge and recreate the pending directories
+		// Remove pending and leftover old roots once before creating suffix subdirs.
+		for dir in [
+			&pending_snapshot_directory,
+			&pending_symlink_directory,
+			&old_snapshot_directory,
+			&old_symlink_directory,
+		] {
+			if Path::new(dir).exists() {
+				fs::remove_dir_all(dir).expect("Failed to remove staging snapshot directory.");
+			}
+		}
 		let suffixes = [("", ""), ("/v2", "../")];
 		for (suffix, _) in suffixes {
 			let versioned_snapshot_directory = format!("{}{}", pending_snapshot_directory, suffix);
 			let versioned_symlink_directory = format!("{}{}", pending_symlink_directory, suffix);
 
-			if fs::metadata(&versioned_snapshot_directory).is_ok() {
-				fs::remove_dir_all(&versioned_snapshot_directory).expect("Failed to remove pending snapshot directory.");
-			}
-			if fs::metadata(&versioned_symlink_directory).is_ok() {
-				fs::remove_dir_all(&versioned_symlink_directory).expect("Failed to remove pending symlink directory.");
-			}
 			fs::create_dir_all(&versioned_snapshot_directory).expect("Failed to create pending snapshot directory");
 			fs::create_dir_all(&versioned_symlink_directory).expect("Failed to create pending symlink directory");
 		}
@@ -265,6 +324,8 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					&pending_symlink_directory,
 					&finalized_snapshot_directory,
 					&finalized_symlink_directory,
+					&old_snapshot_directory,
+					&old_symlink_directory,
 				);
 				self.log_snapshot_summary(&stats);
 
@@ -361,6 +422,8 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						&pending_symlink_directory,
 						&finalized_snapshot_directory,
 						&finalized_symlink_directory,
+						&old_snapshot_directory,
+						&old_symlink_directory,
 					);
 					self.log_snapshot_summary(&stats);
 
@@ -569,6 +632,8 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					&pending_symlink_directory,
 					&finalized_snapshot_directory,
 					&finalized_symlink_directory,
+					&old_snapshot_directory,
+					&old_symlink_directory,
 				);
 				self.log_snapshot_summary(&stats);
 				if pruning_enabled {
@@ -924,15 +989,68 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		pending_symlink_directory: &str,
 		finalized_snapshot_directory: &str,
 		finalized_symlink_directory: &str,
+		old_snapshot_directory: &str,
+		old_symlink_directory: &str,
 	) {
-		if fs::metadata(finalized_snapshot_directory).is_ok() {
-			fs::remove_dir_all(finalized_snapshot_directory).expect("Failed to remove finalized snapshot directory.");
+		if Path::new(old_snapshot_directory).exists() {
+			fs::remove_dir_all(old_snapshot_directory).unwrap_or_else(|err| {
+				panic!(
+					"Failed to remove leftover old snapshot directory {}: {}",
+					old_snapshot_directory, err
+				)
+			});
 		}
-		if fs::metadata(finalized_symlink_directory).is_ok() {
-			fs::remove_dir_all(finalized_symlink_directory).expect("Failed to remove pending symlink directory.");
+		if Path::new(old_symlink_directory).exists() {
+			fs::remove_dir_all(old_symlink_directory).unwrap_or_else(|err| {
+				panic!(
+					"Failed to remove leftover old symlink directory {}: {}",
+					old_symlink_directory, err
+				)
+			});
 		}
-		fs::rename(pending_snapshot_directory, finalized_snapshot_directory).expect("Failed to finalize snapshot directory.");
-		fs::rename(pending_symlink_directory, finalized_symlink_directory).expect("Failed to finalize symlink directory.");
+
+		let had_finalized_snapshots = Path::new(finalized_snapshot_directory).exists();
+		let had_finalized_symlinks = Path::new(finalized_symlink_directory).exists();
+		if had_finalized_snapshots {
+			fs::rename(finalized_snapshot_directory, old_snapshot_directory).unwrap_or_else(|err| {
+				panic!(
+					"Failed to move finalized snapshot directory aside ({} -> {}): {}",
+					finalized_snapshot_directory, old_snapshot_directory, err
+				)
+			});
+		}
+		if had_finalized_symlinks {
+			fs::rename(finalized_symlink_directory, old_symlink_directory).unwrap_or_else(|err| {
+				panic!(
+					"Failed to move finalized symlink directory aside ({} -> {}): {}",
+					finalized_symlink_directory, old_symlink_directory, err
+				)
+			});
+		}
+
+		fs::rename(pending_snapshot_directory, finalized_snapshot_directory).unwrap_or_else(|err| {
+			panic!(
+				"Failed to finalize snapshot directory ({} -> {}): {}",
+				pending_snapshot_directory, finalized_snapshot_directory, err
+			)
+		});
+		fs::rename(pending_symlink_directory, finalized_symlink_directory).unwrap_or_else(|err| {
+			panic!(
+				"Failed to finalize symlink directory ({} -> {}): {}",
+				pending_symlink_directory, finalized_symlink_directory, err
+			)
+		});
+
+		if had_finalized_snapshots {
+			fs::remove_dir_all(old_snapshot_directory).unwrap_or_else(|err| {
+				panic!("Failed to remove old snapshot directory {}: {}", old_snapshot_directory, err)
+			});
+		}
+		if had_finalized_symlinks {
+			fs::remove_dir_all(old_symlink_directory).unwrap_or_else(|err| {
+				panic!("Failed to remove old symlink directory {}: {}", old_symlink_directory, err)
+			});
+		}
 	}
 
 	pub(super) fn round_down_to_nearest_multiple(number: u64, multiple: u64) -> u64 {
@@ -954,4 +1072,240 @@ struct GraphChannelSnapshot {
 	node_two: NodeId,
 	dir0_enabled: bool,
 	dir1_enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::path::PathBuf;
+	use std::sync::atomic::{AtomicU64, Ordering};
+
+	use crate::types::tests::TestLogger;
+
+	struct TempCacheDir(PathBuf);
+
+	impl TempCacheDir {
+		fn new(label: &str) -> Self {
+			static COUNTER: AtomicU64 = AtomicU64::new(0);
+			let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+			let dir = std::env::temp_dir().join(format!(
+				"rgs-swap-test-{}-{}-{}",
+				label,
+				std::process::id(),
+				id
+			));
+			if dir.exists() {
+				fs::remove_dir_all(&dir).unwrap();
+			}
+			fs::create_dir_all(&dir).unwrap();
+			Self(dir)
+		}
+
+		fn path_str(&self) -> String {
+			self.0.to_string_lossy().into_owned()
+		}
+	}
+
+	impl Drop for TempCacheDir {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	fn seed_generation(snap_dir: &str, sym_dir: &str, gen: &str) {
+		let snap_v2 = format!("{}/v2", snap_dir);
+		let sym_v2 = format!("{}/v2", sym_dir);
+		fs::create_dir_all(&snap_v2).unwrap();
+		fs::create_dir_all(&sym_v2).unwrap();
+
+		let scoped_file = format!("snapshot__gen-{}.lngossip", gen);
+		fs::write(format!("{}/{}", snap_v2, scoped_file), format!("scoped-{}", gen)).unwrap();
+		fs::write(format!("{}/empty_delta.lngossip", snap_v2), format!("empty-{}", gen)).unwrap();
+		fs::write(format!("{}/update_time.txt", sym_dir), gen).unwrap();
+
+		symlink(format!("../../snapshots/v2/{}", scoped_file), format!("{}/0.bin", sym_v2)).unwrap();
+		symlink("../../snapshots/v2/empty_delta.lngossip", format!("{}/ref.bin", sym_v2)).unwrap();
+	}
+
+	fn assert_live_generation(cache: &str, gen: &str) {
+		assert_eq!(
+			fs::read_to_string(format!("{}/symlinks/v2/0.bin", cache)).unwrap(),
+			format!("scoped-{}", gen)
+		);
+		assert_eq!(
+			fs::read_to_string(format!("{}/symlinks/v2/ref.bin", cache)).unwrap(),
+			format!("empty-{}", gen)
+		);
+		assert_eq!(fs::read_to_string(format!("{}/symlinks/update_time.txt", cache)).unwrap(), gen);
+	}
+
+	#[test]
+	fn recover_interrupted_swap_crash_point_1_snapshots_moved_aside() {
+		let dir = TempCacheDir::new("crash-1");
+		let cache = dir.path_str();
+		let logger = Arc::new(TestLogger::with_id("swap_test".to_string()));
+
+		seed_generation(&format!("{}/snapshots_old", cache), &format!("{}/symlinks", cache), "1");
+		seed_generation(
+			&format!("{}/snapshots_pending", cache),
+			&format!("{}/symlinks_pending", cache),
+			"2",
+		);
+
+		recover_interrupted_swap(&cache, &logger);
+
+		assert_live_generation(&cache, "1");
+		assert!(!Path::new(&format!("{}/snapshots_old", cache)).exists());
+	}
+
+	#[test]
+	fn recover_interrupted_swap_crash_point_2_both_moved_aside() {
+		let dir = TempCacheDir::new("crash-2");
+		let cache = dir.path_str();
+		let logger = Arc::new(TestLogger::with_id("swap_test".to_string()));
+
+		seed_generation(
+			&format!("{}/snapshots_old", cache),
+			&format!("{}/symlinks_old", cache),
+			"1",
+		);
+		seed_generation(
+			&format!("{}/snapshots_pending", cache),
+			&format!("{}/symlinks_pending", cache),
+			"2",
+		);
+
+		recover_interrupted_swap(&cache, &logger);
+
+		assert_live_generation(&cache, "1");
+		assert!(!Path::new(&format!("{}/snapshots_old", cache)).exists());
+		assert!(!Path::new(&format!("{}/symlinks_old", cache)).exists());
+	}
+
+	#[test]
+	fn recover_interrupted_swap_crash_mid_rollback_restores_matching_old_symlinks() {
+		let dir = TempCacheDir::new("crash-mid-rollback");
+		let cache = dir.path_str();
+		let logger = Arc::new(TestLogger::with_id("swap_test".to_string()));
+
+		// Crash after snapshots_old -> snapshots during rollback: snapshots_pending still exists,
+		// so recovery must finish rolling back symlinks_old instead of rolling forward symlinks_pending.
+		seed_generation(&format!("{}/snapshots", cache), &format!("{}/symlinks_old", cache), "1");
+		seed_generation(
+			&format!("{}/snapshots_pending", cache),
+			&format!("{}/symlinks_pending", cache),
+			"2",
+		);
+
+		recover_interrupted_swap(&cache, &logger);
+
+		assert_live_generation(&cache, "1");
+		assert!(!Path::new(&format!("{}/symlinks_old", cache)).exists());
+	}
+
+	#[test]
+	fn recover_interrupted_swap_crash_point_3_rolls_forward_pending_symlinks() {
+		for with_old in [true, false] {
+			let dir = TempCacheDir::new(if with_old { "crash-3-old" } else { "crash-3-fresh" });
+			let cache = dir.path_str();
+			let logger = Arc::new(TestLogger::with_id("swap_test".to_string()));
+
+			// Crash after snapshots_pending -> snapshots and before symlinks_pending -> symlinks:
+			// snapshots_pending is gone while symlinks_pending remains.
+			if with_old {
+				seed_generation(
+					&format!("{}/snapshots_old", cache),
+					&format!("{}/symlinks_old", cache),
+					"1",
+				);
+			}
+			seed_generation(
+				&format!("{}/snapshots", cache),
+				&format!("{}/symlinks_pending", cache),
+				"2",
+			);
+
+			recover_interrupted_swap(&cache, &logger);
+
+			assert_live_generation(&cache, "2");
+			assert!(!Path::new(&format!("{}/symlinks_pending", cache)).exists());
+		}
+	}
+
+	#[test]
+	fn recover_interrupted_swap_crash_point_4_leaves_finalized_untouched() {
+		let dir = TempCacheDir::new("crash-4");
+		let cache = dir.path_str();
+		let logger = Arc::new(TestLogger::with_id("swap_test".to_string()));
+
+		seed_generation(&format!("{}/snapshots", cache), &format!("{}/symlinks", cache), "2");
+		seed_generation(
+			&format!("{}/snapshots_old", cache),
+			&format!("{}/symlinks_old", cache),
+			"1",
+		);
+
+		recover_interrupted_swap(&cache, &logger);
+
+		assert_live_generation(&cache, "2");
+		assert!(Path::new(&format!("{}/snapshots_old", cache)).exists());
+		assert!(Path::new(&format!("{}/symlinks_old", cache)).exists());
+	}
+
+	#[test]
+	fn swap_pending_directories_replaces_finalized_and_removes_old() {
+		let dir = TempCacheDir::new("swap");
+		let cache = dir.path_str();
+
+		let pending_snap = format!("{}/snapshots_pending", cache);
+		let pending_sym = format!("{}/symlinks_pending", cache);
+		let final_snap = format!("{}/snapshots", cache);
+		let final_sym = format!("{}/symlinks", cache);
+		let old_snap = format!("{}/snapshots_old", cache);
+		let old_sym = format!("{}/symlinks_old", cache);
+
+		// First swap with no pre-existing finalized directories.
+		fs::create_dir_all(&pending_snap).unwrap();
+		fs::write(format!("{}/gen", pending_snap), "1").unwrap();
+		fs::create_dir_all(&pending_sym).unwrap();
+		fs::write(format!("{}/gen", pending_sym), "1").unwrap();
+
+		Snapshotter::<Arc<TestLogger>>::swap_pending_directories(
+			&pending_snap,
+			&pending_sym,
+			&final_snap,
+			&final_sym,
+			&old_snap,
+			&old_sym,
+		);
+		assert_eq!(fs::read_to_string(format!("{}/gen", final_snap)).unwrap(), "1");
+		assert_eq!(fs::read_to_string(format!("{}/gen", final_sym)).unwrap(), "1");
+		assert!(!Path::new(&pending_snap).exists());
+		assert!(!Path::new(&pending_sym).exists());
+		assert!(!Path::new(&old_snap).exists());
+		assert!(!Path::new(&old_sym).exists());
+
+		// Second swap with pre-existing finalized dirs and leftover *_old dirs.
+		fs::create_dir_all(&old_snap).unwrap();
+		fs::create_dir_all(&old_sym).unwrap();
+		fs::create_dir_all(&pending_snap).unwrap();
+		fs::write(format!("{}/gen", pending_snap), "2").unwrap();
+		fs::create_dir_all(&pending_sym).unwrap();
+		fs::write(format!("{}/gen", pending_sym), "2").unwrap();
+
+		Snapshotter::<Arc<TestLogger>>::swap_pending_directories(
+			&pending_snap,
+			&pending_sym,
+			&final_snap,
+			&final_sym,
+			&old_snap,
+			&old_sym,
+		);
+		assert_eq!(fs::read_to_string(format!("{}/gen", final_snap)).unwrap(), "2");
+		assert_eq!(fs::read_to_string(format!("{}/gen", final_sym)).unwrap(), "2");
+		assert!(!Path::new(&pending_snap).exists());
+		assert!(!Path::new(&pending_sym).exists());
+		assert!(!Path::new(&old_snap).exists());
+		assert!(!Path::new(&old_sym).exists());
+	}
 }

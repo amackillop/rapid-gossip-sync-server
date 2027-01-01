@@ -124,6 +124,7 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 	pub async fn start_sync(&self) {
 		log_info!(self.logger, "Starting Rapid Gossip Sync Server");
 		log_info!(self.logger, "Snapshot interval: {} seconds", config::snapshot_generation_interval());
+		snapshot::recover_interrupted_swap(&config::cache_path(), &self.logger);
 
 		// means to indicate sync completion status within this module
 		let (sync_completion_sender, mut sync_completion_receiver) = mpsc::channel::<()>(1);
