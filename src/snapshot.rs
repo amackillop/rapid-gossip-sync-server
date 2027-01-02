@@ -4,8 +4,8 @@ use std::ops::Deref;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use lightning::{log_info, log_warn};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use lightning::{log_error, log_info, log_warn};
 
 use lightning::routing::gossip::{NetworkGraph, NodeId};
 use lightning::util::logger::Logger;
@@ -20,6 +20,9 @@ use crate::pruning_store::{
 	PRUNING_STATE_VERSION,
 };
 use crate::snapshot_config::SnapshotConfig;
+use crate::utxo_check::UtxoCheckConfig;
+use crate::utxo_http::RestEndpoint;
+use crate::utxo_store::{self, UtxoCheckCycleOutcome, UtxoCheckStats};
 
 pub(crate) fn recover_interrupted_swap<L: Deref>(cache_path: &str, logger: &L)
 where
@@ -80,6 +83,7 @@ pub(crate) struct SnapshotCycleReport {
 	pub(crate) forward_gap: bool,
 	pub(crate) backward_step: bool,
 	pub(crate) stats: SnapshotStats,
+	pub(crate) utxo_check_stats: Option<UtxoCheckStats>,
 }
 
 pub(crate) struct Snapshotter<L: Deref + Clone> where L::Target: Logger {
@@ -87,6 +91,8 @@ pub(crate) struct Snapshotter<L: Deref + Clone> where L::Target: Logger {
 	logger: L,
 	pruning_config: PruningConfig,
 	snapshot_config: SnapshotConfig,
+	utxo_check_config: UtxoCheckConfig,
+	utxo_rest_endpoint: Option<RestEndpoint>,
 }
 
 impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
@@ -104,13 +110,56 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		Self::with_config(network_graph, logger, pruning_config, SnapshotConfig::default())
 	}
 
+	#[cfg(test)]
 	pub fn with_config(
 		network_graph: Arc<NetworkGraph<L>>,
 		logger: L,
 		pruning_config: PruningConfig,
 		snapshot_config: SnapshotConfig,
 	) -> Self {
-		Self { network_graph, logger, pruning_config, snapshot_config }
+		Self::with_utxo_check_config(
+			network_graph,
+			logger,
+			pruning_config,
+			snapshot_config,
+			UtxoCheckConfig::default(),
+		)
+	}
+
+	pub fn with_utxo_check_config(
+		network_graph: Arc<NetworkGraph<L>>,
+		logger: L,
+		pruning_config: PruningConfig,
+		snapshot_config: SnapshotConfig,
+		utxo_check_config: UtxoCheckConfig,
+	) -> Self {
+		Self {
+			network_graph,
+			logger,
+			pruning_config,
+			snapshot_config,
+			utxo_check_config,
+			utxo_rest_endpoint: None,
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn with_utxo_check_endpoint(
+		network_graph: Arc<NetworkGraph<L>>,
+		logger: L,
+		pruning_config: PruningConfig,
+		snapshot_config: SnapshotConfig,
+		utxo_check_config: UtxoCheckConfig,
+		endpoint: RestEndpoint,
+	) -> Self {
+		Self {
+			network_graph,
+			logger,
+			pruning_config,
+			snapshot_config,
+			utxo_check_config,
+			utxo_rest_endpoint: Some(endpoint),
+		}
 	}
 
 	pub(crate) async fn snapshot_gossip(&self) {
@@ -339,7 +388,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					&old_snapshot_directory,
 					&old_symlink_directory,
 				);
-				self.log_snapshot_summary(&stats);
+				self.log_snapshot_summary(&stats, None);
 
 				SnapshotCycleReport {
 					reference_timestamp: reference_timestamp_u32,
@@ -349,6 +398,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					forward_gap: false,
 					backward_step: false,
 					stats,
+					utxo_check_stats: None,
 				}
 			}
 			SnapshotBranch::Managed {
@@ -416,7 +466,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						&old_snapshot_directory,
 						&old_symlink_directory,
 					);
-					self.log_snapshot_summary(&stats);
+					self.log_snapshot_summary(&stats, None);
 
 					return SnapshotCycleReport {
 						reference_timestamp: reference_timestamp_u32,
@@ -426,6 +476,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						forward_gap,
 						backward_step,
 						stats,
+						utxo_check_stats: None,
 					};
 				}
 
@@ -463,10 +514,73 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 				}
 
 				self.network_graph.remove_stale_channels_and_tracking_with_time(now_secs);
+
+				let mut utxo_check_outcome: Option<UtxoCheckCycleOutcome> = None;
+				let mut db_capacities = HashMap::new();
+				if dual_endpoints && self.utxo_check_config.enabled {
+					let preflight_scids = self.collect_bidirectional_scids();
+					let preflight_scids_i64: Vec<i64> =
+						preflight_scids.iter().map(|&scid| scid as i64).collect();
+					db_capacities =
+						pruning_store::load_db_candidate_capacities(&client, &preflight_scids_i64)
+							.await;
+					let mut candidate_scids: Vec<u64> = db_capacities.keys().copied().collect();
+					candidate_scids.sort_unstable();
+
+					let endpoint_res = match self.utxo_rest_endpoint.clone() {
+						Some(ep) => Ok(ep),
+						None => RestEndpoint::from_env(),
+					};
+					let outcome = match endpoint_res {
+						Ok(endpoint) => {
+							utxo_store::run_utxo_check_cycle(
+								&client,
+								&endpoint,
+								config::network(),
+								&candidate_scids,
+								&self.utxo_check_config,
+								now_secs,
+								reference_timestamp as i64,
+								&self.logger,
+							)
+							.await
+						}
+						Err(err) => {
+							log_error!(
+								self.logger,
+								"UTXO spentness check degraded due to invalid REST endpoint configuration: {}",
+								err
+							);
+							utxo_store::degraded_outcome_from_cache(
+								&client,
+								&candidate_scids,
+								reference_timestamp as i64,
+								Instant::now(),
+							)
+							.await
+						}
+					};
+					utxo_check_outcome = Some(outcome);
+				}
+
 				let (graph_channels, captured_node_details) = self.capture_graph_snapshot();
-				let graph_scids: Vec<i64> = graph_channels.iter().map(|c| c.scid as i64).collect();
-				let db_capacities =
-					pruning_store::load_db_candidate_capacities(&client, &graph_scids).await;
+				if db_capacities.is_empty() {
+					let graph_scids: Vec<i64> =
+						graph_channels.iter().map(|c| c.scid as i64).collect();
+					db_capacities =
+						pruning_store::load_db_candidate_capacities(&client, &graph_scids).await;
+				} else {
+					let new_scids: Vec<i64> = graph_channels
+						.iter()
+						.filter(|c| !db_capacities.contains_key(&c.scid))
+						.map(|c| c.scid as i64)
+						.collect();
+					if !new_scids.is_empty() {
+						let extra =
+							pruning_store::load_db_candidate_capacities(&client, &new_scids).await;
+						db_capacities.extend(extra);
+					}
+				}
 
 				let mut candidates = Vec::with_capacity(db_capacities.len());
 				let mut candidate_channels = Vec::with_capacity(db_capacities.len());
@@ -488,6 +602,8 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						});
 					}
 				}
+				let pre_filter_candidate_channels = candidates.len();
+				let pre_filter_candidate_nodes = candidate_nodes.len();
 
 				let drain_active = next_legacy_v2_drain_at.is_some();
 				if dual_endpoints {
@@ -505,8 +621,29 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 					let nodes_with_details: HashSet<NodeId> =
 						captured_node_details.keys().copied().collect();
 
+					// Exclude spent channels from /snapshot/v2/pruned only, keeping ManagedSnapshotView unfiltered.
+					let (pruning_candidates, excluded_pinned_channels) =
+						if let Some(outcome) = utxo_check_outcome.as_ref() {
+							let mut eligible = Vec::with_capacity(candidates.len());
+							let mut excl_pinned = 0usize;
+							for c in &candidates {
+								if outcome.excluded_scids.contains(&c.scid) {
+									if self.pruning_config.pinned_nodes.contains(&c.node_one)
+										|| self.pruning_config.pinned_nodes.contains(&c.node_two)
+									{
+										excl_pinned += 1;
+									}
+								} else {
+									eligible.push(*c);
+								}
+							}
+							(eligible, excl_pinned)
+						} else {
+							(candidates, 0)
+						};
+
 					let selection = select_pruned_graph(
-						&candidates,
+						&pruning_candidates,
 						&nodes_with_details,
 						&self.pruning_config,
 						&prev,
@@ -602,10 +739,10 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						dual_endpoints: true,
 						legacy_v2_drain_at: next_legacy_v2_drain_at,
 						from_legacy_v1_stats: false,
-						candidate_channels: selection.candidate_channels,
+						candidate_channels: pre_filter_candidate_channels,
 						kept_channels: selection.selected_channels.len(),
 						max_channels: self.pruning_config.max_channels,
-						candidate_nodes: selection.candidate_nodes,
+						candidate_nodes: pre_filter_candidate_nodes,
 						kept_nodes: selection.selected_nodes.len(),
 						max_nodes: self.pruning_config.max_nodes,
 						pinned_nodes_count: self.pruning_config.pinned_nodes.len(),
@@ -620,6 +757,13 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						evicted_nodes_7d,
 					};
 					Self::write_pending_metadata(&pending_symlink_directory, update_time, &stats);
+					let utxo_check_stats = utxo_check_outcome.as_ref().map(|o| o.stats);
+					if let Some(utxo_stats) = utxo_check_stats.as_ref() {
+						utxo_store::write_utxo_check_stats_atomic(
+							&pending_symlink_directory,
+							utxo_stats,
+						);
+					}
 
 					let next_meta = PruningMetaRow {
 						state_version: PRUNING_STATE_VERSION,
@@ -659,12 +803,14 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						&old_snapshot_directory,
 						&old_symlink_directory,
 					);
-					self.log_snapshot_summary(&stats);
+					self.log_snapshot_summary(&stats, utxo_check_stats.as_ref());
 					self.log_pruning_warnings(
 						&stats,
+						selection.candidate_channels,
 						selection.unmatched_pinned_nodes,
 						selection.pinned_channels_candidate,
 						selection.pinned_channels_induced,
+						excluded_pinned_channels,
 					);
 
 					SnapshotCycleReport {
@@ -675,6 +821,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						forward_gap,
 						backward_step,
 						stats,
+						utxo_check_stats,
 					}
 				} else {
 					let candidate_channel_count = candidates.len();
@@ -770,7 +917,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						&old_snapshot_directory,
 						&old_symlink_directory,
 					);
-					self.log_snapshot_summary(&stats);
+					self.log_snapshot_summary(&stats, None);
 
 					SnapshotCycleReport {
 						reference_timestamp: reference_timestamp_u32,
@@ -780,6 +927,7 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 						forward_gap,
 						backward_step,
 						stats,
+						utxo_check_stats: None,
 					}
 				}
 			}
@@ -823,16 +971,34 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		}
 	}
 
-	fn log_snapshot_summary(&self, stats: &SnapshotStats) {
+	fn log_snapshot_summary(&self, stats: &SnapshotStats, utxo_stats: Option<&UtxoCheckStats>) {
 		let max_channels = stats
 			.max_channels
 			.map_or_else(|| "none".to_string(), |v| v.to_string());
 		let max_nodes = stats
 			.max_nodes
 			.map_or_else(|| "none".to_string(), |v| v.to_string());
+		let utxo_suffix = match utxo_stats {
+			Some(u) => format!(
+				" utxo_degraded={} utxo_breaker={} utxo_breaker_absent={} utxo_excluded={} utxo_absent_grace={} utxo_unchecked={} utxo_needs_backfill={} utxo_requests={} utxo_backfill_blocks={} utxo_txid_refresh_blocks={} utxo_duration_ms={} utxo_tip={}",
+				u.utxo_check_degraded,
+				u.utxo_mass_spend_breaker_tripped,
+				u.utxo_breaker_observed_absent,
+				u.utxo_excluded_channels,
+				u.utxo_absent_grace_channels,
+				u.utxo_unchecked_channels,
+				u.utxo_needs_backfill_channels,
+				u.utxo_requests,
+				u.utxo_backfill_blocks,
+				u.utxo_txid_refresh_blocks,
+				u.utxo_check_duration_ms,
+				u.utxo_last_tip_height.map_or_else(|| "none".to_string(), |h| h.to_string()),
+			),
+			None => String::new(),
+		};
 		log_info!(
 			self.logger,
-			"Snapshot summary at {}: pruning={} drain={} channels={}/{} (cap={}) nodes={}/{} (cap={}) pinned_nodes={} pinned_channels={} entered_channels={} (7d={}) evicted_channels={} (7d={}) entered_nodes={} (7d={}) evicted_nodes={} (7d={})",
+			"Snapshot summary at {}: pruning={} drain={} channels={}/{} (cap={}) nodes={}/{} (cap={}) pinned_nodes={} pinned_channels={} entered_channels={} (7d={}) evicted_channels={} (7d={}) entered_nodes={} (7d={}) evicted_nodes={} (7d={}){}",
 			stats.reference_timestamp,
 			stats.pruning_enabled,
 			stats.drain_active,
@@ -852,40 +1018,50 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 			stats.entered_nodes_7d,
 			stats.evicted_nodes,
 			stats.evicted_nodes_7d,
+			utxo_suffix,
 		);
 	}
 
 	fn log_pruning_warnings(
 		&self,
 		stats: &SnapshotStats,
+		eligible_candidate_channels: usize,
 		unmatched_pinned_nodes: usize,
 		pinned_channels_candidate: usize,
 		pinned_channels_induced: usize,
+		excluded_pinned_channels: usize,
 	) {
 		if self.pruning_config.pinned_nodes.is_empty()
-			&& stats.kept_channels < stats.candidate_channels
+			&& stats.kept_channels < eligible_candidate_channels
 		{
 			log_warn!(
 				self.logger,
 				"Pruning evicted {} of {} candidate channels with zero pinned nodes configured",
-				stats.candidate_channels - stats.kept_channels,
-				stats.candidate_channels
+				eligible_candidate_channels - stats.kept_channels,
+				eligible_candidate_channels
 			);
 		}
 		let pinned_nodes_len = self.pruning_config.pinned_nodes.len();
 		if unmatched_pinned_nodes > 0 {
+			let excluded_note = if excluded_pinned_channels > 0 {
+				format!(" ({} pinned channel(s) excluded by UTXO spentness check)", excluded_pinned_channels)
+			} else {
+				String::new()
+			};
 			if unmatched_pinned_nodes == pinned_nodes_len {
 				log_warn!(
 					self.logger,
-					"Configured {} pinned node(s) matched zero public bidirectional channels",
-					pinned_nodes_len
+					"Configured {} pinned node(s) matched zero public bidirectional channels{}",
+					pinned_nodes_len,
+					excluded_note
 				);
 			} else {
 				log_warn!(
 					self.logger,
-					"{} of {} configured pinned node(s) matched zero public bidirectional channels",
+					"{} of {} configured pinned node(s) matched zero public bidirectional channels{}",
 					unmatched_pinned_nodes,
-					pinned_nodes_len
+					pinned_nodes_len,
+					excluded_note
 				);
 			}
 		}
@@ -1069,6 +1245,21 @@ impl<L: Deref + Clone> Snapshotter<L> where L::Target: Logger {
 		}
 
 		snapshot_filenames_by_scope
+	}
+
+	fn collect_bidirectional_scids(&self) -> Vec<u64> {
+		let read_only_graph = self.network_graph.read_only();
+		let mut scids = Vec::new();
+		for (_, channel_info) in read_only_graph.channels().unordered_iter() {
+			if let (Some(announcement), Some(_), Some(_)) = (
+				channel_info.announcement_message.as_ref(),
+				channel_info.one_to_two.as_ref(),
+				channel_info.two_to_one.as_ref(),
+			) {
+				scids.push(announcement.contents.short_channel_id);
+			}
+		}
+		scids
 	}
 
 	fn capture_graph_snapshot(&self) -> (Vec<GraphChannelSnapshot>, HashMap<NodeId, NodeDetails>) {

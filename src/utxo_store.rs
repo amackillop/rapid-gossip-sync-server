@@ -1,6 +1,5 @@
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::fmt;
 use std::fs::{self, File};
 #[cfg(test)]
@@ -12,6 +11,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, Network, Txid};
 use lightning::{log_error, log_info, log_warn};
 use lightning::util::logger::Logger;
+#[cfg(test)]
 use serde_json::{Map, Value};
 use tokio_postgres::Client;
 
@@ -110,6 +110,7 @@ impl UtxoCheckStats {
 		encoded
 	}
 
+	#[cfg(test)]
 	pub(crate) fn from_json(input: &str) -> Result<Self, UtxoCheckStatsParseError> {
 		let value: Value = serde_json::from_str(input)
 			.map_err(|source| UtxoCheckStatsParseError::InvalidJson { source: source.to_string() })?;
@@ -160,6 +161,7 @@ impl UtxoCheckStats {
 	}
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UtxoCheckStatsParseError {
 	InvalidJson { source: String },
@@ -169,6 +171,7 @@ pub(crate) enum UtxoCheckStatsParseError {
 	InvalidFieldType { field: &'static str, expected: &'static str },
 }
 
+#[cfg(test)]
 impl fmt::Display for UtxoCheckStatsParseError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
@@ -191,6 +194,7 @@ impl fmt::Display for UtxoCheckStatsParseError {
 	}
 }
 
+#[cfg(test)]
 impl std::error::Error for UtxoCheckStatsParseError {}
 
 #[cfg(test)]
@@ -224,6 +228,7 @@ impl std::error::Error for UtxoCheckStatsReadError {
 	}
 }
 
+#[cfg(test)]
 fn take_field<'a>(
 	map: &'a Map<String, Value>,
 	field: &'static str,
@@ -231,24 +236,28 @@ fn take_field<'a>(
 	map.get(field).ok_or(UtxoCheckStatsParseError::MissingField { field })
 }
 
+#[cfg(test)]
 fn take_bool(map: &Map<String, Value>, field: &'static str) -> Result<bool, UtxoCheckStatsParseError> {
 	take_field(map, field)?
 		.as_bool()
 		.ok_or(UtxoCheckStatsParseError::InvalidFieldType { field, expected: "a boolean" })
 }
 
+#[cfg(test)]
 fn take_i64(map: &Map<String, Value>, field: &'static str) -> Result<i64, UtxoCheckStatsParseError> {
 	take_field(map, field)?
 		.as_i64()
 		.ok_or(UtxoCheckStatsParseError::InvalidFieldType { field, expected: "an i64 integer" })
 }
 
+#[cfg(test)]
 fn take_u64(map: &Map<String, Value>, field: &'static str) -> Result<u64, UtxoCheckStatsParseError> {
 	take_field(map, field)?
 		.as_u64()
 		.ok_or(UtxoCheckStatsParseError::InvalidFieldType { field, expected: "a non-negative u64 integer" })
 }
 
+#[cfg(test)]
 fn take_usize(
 	map: &Map<String, Value>,
 	field: &'static str,
@@ -258,6 +267,7 @@ fn take_usize(
 		.map_err(|_| UtxoCheckStatsParseError::InvalidFieldType { field, expected: "a usize integer" })
 }
 
+#[cfg(test)]
 fn take_opt_u32(
 	map: &Map<String, Value>,
 	field: &'static str,
@@ -1486,7 +1496,6 @@ mod tests {
 	enum MockAction {
 		Reply { status: &'static str, body: Vec<u8> },
 		DelayThenClose { delay: Duration },
-		CloseImmediately,
 	}
 
 	async fn spawn_mock_rest<F>(handler: F) -> (RestEndpoint, Arc<Mutex<Vec<String>>>)
@@ -1513,9 +1522,6 @@ mod tests {
 							}
 							MockAction::DelayThenClose { delay } => {
 								tokio::time::sleep(delay).await;
-								break;
-							}
-							MockAction::CloseImmediately => {
 								break;
 							}
 						}

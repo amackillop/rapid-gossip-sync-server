@@ -47,6 +47,10 @@ can be made by setting environment variables, whose usage is as follows:
 | RAPID_GOSSIP_SYNC_SERVER_SYMLINK_GRANULARITY_INTERVAL | 10800               | The interval in seconds between generated timestamp symlinks (minimum `3600`)                                               |
 | RAPID_GOSSIP_SYNC_SERVER_ENABLE_V1                    | true                | Emit legacy v1 snapshots and root symlinks alongside v2 outputs                                                             |
 | RAPID_GOSSIP_SYNC_SERVER_BOUND_SYMLINKS_TO_SCOPE      | false               | Emit symlinks only for `0.bin`, `<reference>.bin`, and the finite delta window; requires HTTP server fallback to `0.bin`    |
+| RAPID_GOSSIP_SYNC_SERVER_PRUNE_CHECK_UTXO_SPENTNESS   | false               | Check `/snapshot/v2/pruned` candidate funding outpoints against Bitcoin Core `/rest/getutxos/` and write `symlinks/utxo_check_stats.json` |
+| RAPID_GOSSIP_SYNC_SERVER_UTXO_RECHECK_SECS            | 21600               | Minimum seconds before re-checking `Unspent` or `Excluded` outpoints on a new tip (`0` re-checks on every tip change)        |
+| RAPID_GOSSIP_SYNC_SERVER_UTXO_EXCLUSION_DELAY_BLOCKS  | 72                  | Blocks an outpoint must remain freshly observed absent before funding-txid refresh and exclusion (minimum `1`)               |
+| RAPID_GOSSIP_SYNC_SERVER_UTXO_MAX_NEW_ABSENT_PCT      | 5                   | Percentage (`1..=100`) of newly absent eligible outpoints (when > 10) that trips the mass-spend breaker (`100` disables it)  |
 | BITCOIN_REST_DOMAIN                        | 127.0.0.1           | Domain of the [bitcoind REST server](https://github.com/bitcoin/bitcoin/blob/master/doc/REST-interface.md) |
 | BITCOIN_REST_PORT                          | 8332                | HTTP port of the bitcoind REST server                                                                      |
 | BITCOIN_REST_PATH                          | /rest/              | Path infix to access the bitcoind REST endpoints                                                           |

@@ -4179,3 +4179,766 @@ async fn test_disable_v1_byte_identical_v2_and_cleans_legacy_v1_on_swap() {
 
 	clean_test_db().await;
 }
+
+mod utxo_spentness_e2e {
+	use super::*;
+	use std::collections::HashMap;
+	use std::sync::Mutex;
+
+	use bitcoin::blockdata::block::{Header, Version};
+	use bitcoin::consensus::Encodable;
+	use bitcoin::locktime::absolute::LockTime;
+	use bitcoin::transaction::Version as TxVersion;
+	use bitcoin::{
+		Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+		TxMerkleNode, TxOut, Txid, Witness,
+	};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::{TcpListener, TcpStream};
+
+	use crate::pruning_store::SnapshotStats;
+	use crate::utxo_check::{CheckedMeta, UtxoCheckConfig, UtxoRecord};
+	use crate::utxo_http::RestEndpoint;
+	use crate::utxo_store::{self, UTXO_CHECK_STATS_FILENAME};
+
+	fn make_scid(height: u32, tx_index: u32, vout: u32) -> u64 {
+		(u64::from(height) << 40) | (u64::from(tx_index) << 16) | u64::from(vout)
+	}
+
+	fn make_tx(seed: u8) -> Transaction {
+		Transaction {
+			version: TxVersion::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint {
+					txid: Txid::from_byte_array([seed; 32]),
+					vout: 0,
+				},
+				script_sig: ScriptBuf::new(),
+				sequence: Sequence::MAX,
+				witness: Witness::new(),
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(100_000),
+				script_pubkey: ScriptBuf::new(),
+			}],
+		}
+	}
+
+	fn make_block(nonce: u32, txs: Vec<Transaction>) -> Block {
+		Block {
+			header: Header {
+				version: Version::TWO,
+				prev_blockhash: BlockHash::all_zeros(),
+				merkle_root: TxMerkleNode::all_zeros(),
+				time: 1_700_000_000 + nonce,
+				bits: CompactTarget::from_consensus(0x207fffff),
+				nonce,
+			},
+			txdata: txs,
+		}
+	}
+
+	fn encode_block(block: &Block) -> Vec<u8> {
+		let mut out = Vec::new();
+		block.consensus_encode(&mut out).unwrap();
+		out
+	}
+
+	fn encode_getutxos(height: i32, tip: [u8; 32], bits: &[bool]) -> Vec<u8> {
+		let mut out = Vec::new();
+		out.extend_from_slice(&height.to_le_bytes());
+		out.extend_from_slice(&tip);
+		let bitmap_len = (bits.len() + 7) / 8;
+		out.push(bitmap_len as u8);
+		let mut bitmap = vec![0u8; bitmap_len];
+		let mut set_count = 0usize;
+		for (i, &hit) in bits.iter().enumerate() {
+			if hit {
+				bitmap[i / 8] |= 1 << (i % 8);
+				set_count += 1;
+			}
+		}
+		out.extend_from_slice(&bitmap);
+		out.push(set_count as u8);
+		for _ in 0..set_count {
+			out.extend_from_slice(&0u32.to_le_bytes());
+			out.extend_from_slice(&100u32.to_le_bytes());
+			TxOut { value: Amount::from_sat(100_000), script_pubkey: ScriptBuf::new() }
+				.consensus_encode(&mut out)
+				.unwrap();
+		}
+		out
+	}
+
+	fn display_hex_from_internal(mut bytes: [u8; 32]) -> String {
+		bytes.reverse();
+		bytes.to_lower_hex_string()
+	}
+
+	fn chaininfo_body(blocks: u32, tip_internal: [u8; 32]) -> Vec<u8> {
+		format!(
+			"{{\"blocks\":{},\"bestblockhash\":\"{}\"}}",
+			blocks,
+			display_hex_from_internal(tip_internal)
+		)
+		.into_bytes()
+	}
+
+	fn mainnet_genesis() -> [u8; 32] {
+		ChainHash::using_genesis_block(Network::Bitcoin).to_bytes()
+	}
+
+	async fn read_request_path(stream: &mut TcpStream) -> Option<String> {
+		let mut buf = Vec::new();
+		let mut scratch = [0u8; 2048];
+		loop {
+			if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+				let head = String::from_utf8(buf[..pos].to_vec()).unwrap();
+				let first_line = head.lines().next().unwrap();
+				return Some(first_line.split_whitespace().nth(1).unwrap().to_string());
+			}
+			let n = stream.read(&mut scratch).await.unwrap();
+			if n == 0 {
+				return None;
+			}
+			buf.extend_from_slice(&scratch[..n]);
+		}
+	}
+
+	async fn write_response(stream: &mut TcpStream, status: &str, body: &[u8]) {
+		let header = format!("HTTP/1.1 {}\r\nContent-Length: {}\r\n\r\n", status, body.len());
+		let _ = stream.write_all(header.as_bytes()).await;
+		let _ = stream.write_all(body).await;
+		let _ = stream.flush().await;
+	}
+
+	struct MockRestState {
+		genesis: [u8; 32],
+		height: u32,
+		tip: [u8; 32],
+		blocks: HashMap<u32, (BlockHash, Vec<u8>)>,
+		unspent_by_txid: HashMap<String, bool>,
+		getutxos_status: Option<&'static str>,
+		requests: Vec<String>,
+	}
+
+	async fn spawn_stateful_mock(state: Arc<Mutex<MockRestState>>) -> RestEndpoint {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let endpoint = RestEndpoint::new(addr.ip().to_string(), addr.port(), "/rest/").unwrap();
+		tokio::spawn(async move {
+			while let Ok((mut stream, _)) = listener.accept().await {
+				let st = Arc::clone(&state);
+				tokio::spawn(async move {
+					while let Some(path) = read_request_path(&mut stream).await {
+						let (status, body) = {
+							let mut guard = st.lock().unwrap();
+							guard.requests.push(path.clone());
+							if path == "/rest/blockhashbyheight/0.bin" {
+								("200 OK", guard.genesis.to_vec())
+							} else if path == "/rest/chaininfo.json" {
+								("200 OK", chaininfo_body(guard.height, guard.tip))
+							} else if let Some(rest) = path.strip_prefix("/rest/blockhashbyheight/") {
+								let h: u32 = rest.trim_end_matches(".bin").parse().unwrap();
+								match guard.blocks.get(&h) {
+									Some((hash, _)) => ("200 OK", hash.to_byte_array().to_vec()),
+									None => ("404 Not Found", b"Block height out of range".to_vec()),
+								}
+							} else if let Some(rest) = path.strip_prefix("/rest/block/") {
+								let hash_hex = rest.trim_end_matches(".bin");
+								match guard.blocks.values().find(|(hash, _)| hash.to_string() == hash_hex) {
+									Some((_, raw)) => ("200 OK", raw.clone()),
+									None => ("404 Not Found", b"missing block".to_vec()),
+								}
+							} else if let Some(rest) = path.strip_prefix("/rest/getutxos/") {
+								if let Some(err_status) = guard.getutxos_status {
+									(err_status, b"unavailable".to_vec())
+								} else {
+									let bits: Vec<bool> = rest
+										.trim_end_matches(".bin")
+										.split('/')
+										.map(|op| {
+											let txid_hex = op.split('-').next().unwrap();
+											*guard.unspent_by_txid.get(txid_hex).unwrap_or(&false)
+										})
+										.collect();
+									("200 OK", encode_getutxos(guard.height as i32, guard.tip, &bits))
+								}
+							} else {
+								panic!("unexpected mock path {}", path);
+							}
+						};
+						write_response(&mut stream, status, &body).await;
+					}
+				});
+			}
+		});
+		endpoint
+	}
+
+	fn load_graph_from_blob(logger: Arc<TestLogger>, blob: &[u8], now: u64) -> NetworkGraph<Arc<TestLogger>> {
+		let g = NetworkGraph::new(Network::Bitcoin, logger.clone());
+		RapidGossipSync::new(&g, logger).update_network_graph_no_std(blob, Some(now)).unwrap();
+		g
+	}
+
+	#[tokio::test]
+	async fn test_utxo_grace_exclusion_prefilter_stats_and_unfiltered_v2() {
+		let schema_sanitizer = SchemaSanitizer::new();
+		let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+		let scid_big = make_scid(100, 0, 0);
+		let scid_small = make_scid(100, 1, 0);
+		let tx_big = make_tx(1);
+		let tx_small = make_tx(2);
+		let blk100 = make_block(100, vec![tx_big.clone(), tx_small.clone()]);
+		let mut blocks = HashMap::new();
+		blocks.insert(100, (blk100.block_hash(), encode_block(&blk100)));
+		let mut unspent = HashMap::new();
+		unspent.insert(tx_big.compute_txid().to_string(), false);
+		unspent.insert(tx_small.compute_txid().to_string(), true);
+
+		let mock_state = Arc::new(Mutex::new(MockRestState {
+			genesis: mainnet_genesis(),
+			height: 150,
+			tip: [0x11; 32],
+			blocks,
+			unspent_by_txid: unspent,
+			getutxos_status: None,
+			requests: Vec::new(),
+		}));
+		let endpoint = spawn_stateful_mock(Arc::clone(&mock_state)).await;
+
+		let r1 = TEST_BASE_TS;
+		let t_seed = (r1 - 600) as u32;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_big, 1, 2, 5_000_000, t_seed, t_seed, 10, 11).await;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_small, 3, 4, 1_000_000, t_seed, t_seed, 20, 21).await;
+
+		let pruning_cfg = crate::pruning::PruningConfig {
+			max_channels: Some(1),
+			..crate::pruning::PruningConfig::unbounded()
+		};
+		let utxo_cfg = UtxoCheckConfig {
+			enabled: true,
+			exclusion_delay_blocks: 72,
+			..UtxoCheckConfig::default()
+		};
+		let snap = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			pruning_cfg,
+			snapshot_config::SnapshotConfig::default(),
+			utxo_cfg,
+			endpoint,
+		);
+		let cache = cache_sanitizer.cache_path();
+		let scopes = [SLOT_3H, u64::MAX];
+
+		// Cycle 1 (height 150): big enters Absent grace and stays eligible.
+		let rep1 = snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1).await;
+		let g1 = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(), r1);
+		assert!(g1.read_only().channel(scid_big).is_some());
+		assert!(g1.read_only().channel(scid_small).is_none());
+		assert_eq!(rep1.utxo_check_stats.unwrap().utxo_absent_grace_channels, 1);
+		assert_eq!(rep1.utxo_check_stats.unwrap().utxo_excluded_channels, 0);
+
+		// Snapshot stats stay exact 24 fields with no utxo_ keys.
+		let raw_snap_stats = fs::read_to_string(format!("{}/symlinks/snapshot_stats.json", cache)).unwrap();
+		assert!(!raw_snap_stats.contains("utxo_"));
+		let parsed_snap_stats = SnapshotStats::from_json(&raw_snap_stats).unwrap();
+		let snap_json_obj: serde_json::Map<String, serde_json::Value> =
+			serde_json::from_str(&raw_snap_stats).unwrap();
+		assert_eq!(snap_json_obj.len(), 24);
+		assert_eq!(parsed_snap_stats.candidate_channels, 2);
+
+		// Cycle 2 (height 221, 71 blocks absent): big stays eligible.
+		{
+			let mut guard = mock_state.lock().unwrap();
+			guard.height = 221;
+			guard.tip = [0x22; 32];
+		}
+		let rep2 = snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + SLOT_3H).await;
+		let g2 = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(), r1 + SLOT_3H);
+		assert!(g2.read_only().channel(scid_big).is_some());
+		assert_eq!(rep2.utxo_check_stats.unwrap().utxo_absent_grace_channels, 1);
+		assert_eq!(rep2.utxo_check_stats.unwrap().utxo_excluded_channels, 0);
+
+		// Cycle 3 (height 222, 72 blocks absent): txid refresh promotes big to Excluded; small enters pruned; /v2 stays unfiltered.
+		{
+			let mut guard = mock_state.lock().unwrap();
+			guard.height = 222;
+			guard.tip = [0x33; 32];
+		}
+		let rep3 = snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + 2 * SLOT_3H).await;
+		let g3_pruned = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(), r1 + 2 * SLOT_3H);
+		assert!(g3_pruned.read_only().channel(scid_big).is_none());
+		assert!(g3_pruned.read_only().channel(scid_small).is_some());
+
+		let g3_full = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/0.bin", cache)).unwrap(), r1 + 2 * SLOT_3H);
+		assert!(g3_full.read_only().channel(scid_big).is_some());
+		assert!(g3_full.read_only().channel(scid_small).is_some());
+
+		assert_eq!(rep3.stats.candidate_channels, 2);
+		assert_eq!(rep3.stats.kept_channels, 1);
+		let ustats3 = utxo_store::read_utxo_check_stats(&format!("{}/symlinks", cache)).unwrap().unwrap();
+		assert_eq!(ustats3.utxo_excluded_channels, 1);
+		assert_eq!(ustats3.utxo_absent_grace_channels, 0);
+		assert_eq!(ustats3.utxo_txid_refresh_blocks, 1);
+		// Cycle 3 had 1 eligible candidate and kept 1, so only cycles 1 and 2 logged "Pruning evicted".
+		logger.assert_log_contains("rapid_gossip_sync_server::snapshot", "Pruning evicted", 2);
+
+		clean_test_db().await;
+	}
+
+	#[tokio::test]
+	async fn test_utxo_pinned_channel_grace_and_excluded_annotation() {
+		let schema_sanitizer = SchemaSanitizer::new();
+		let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+		let scid_pinned = make_scid(100, 0, 0);
+		let scid_other = make_scid(100, 1, 0);
+		let tx_pinned = make_tx(10);
+		let tx_other = make_tx(11);
+		let blk100 = make_block(100, vec![tx_pinned.clone(), tx_other.clone()]);
+		let mut blocks = HashMap::new();
+		blocks.insert(100, (blk100.block_hash(), encode_block(&blk100)));
+		let mut unspent = HashMap::new();
+		unspent.insert(tx_pinned.compute_txid().to_string(), false);
+		unspent.insert(tx_other.compute_txid().to_string(), true);
+
+		let mock_state = Arc::new(Mutex::new(MockRestState {
+			genesis: mainnet_genesis(),
+			height: 150,
+			tip: [0x11; 32],
+			blocks,
+			unspent_by_txid: unspent,
+			getutxos_status: None,
+			requests: Vec::new(),
+		}));
+		let endpoint = spawn_stateful_mock(Arc::clone(&mock_state)).await;
+
+		let r1 = TEST_BASE_TS;
+		let t_seed = (r1 - 600) as u32;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_pinned, 1, 2, 500_000, t_seed, t_seed, 10, 11).await;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_other, 3, 4, 5_000_000, t_seed, t_seed, 20, 21).await;
+
+		let mut pruning_cfg = crate::pruning::PruningConfig {
+			max_channels: Some(1),
+			..crate::pruning::PruningConfig::unbounded()
+		};
+		pruning_cfg.pinned_nodes.insert(test_node_id(1));
+		let utxo_cfg = UtxoCheckConfig { enabled: true, ..UtxoCheckConfig::default() };
+		let snap = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			pruning_cfg,
+			snapshot_config::SnapshotConfig::default(),
+			utxo_cfg,
+			endpoint,
+		);
+		let cache = cache_sanitizer.cache_path();
+		let scopes = [SLOT_3H, u64::MAX];
+
+		// Height 150 -> 221: pinned channel stays alive in v2/pruned throughout 0..71 grace.
+		snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1).await;
+		{
+			let mut guard = mock_state.lock().unwrap();
+			guard.height = 221;
+			guard.tip = [0x22; 32];
+		}
+		snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + SLOT_3H).await;
+		let g_grace = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(), r1 + SLOT_3H);
+		assert!(g_grace.read_only().channel(scid_pinned).is_some());
+		logger.assert_log_contains("rapid_gossip_sync_server::snapshot", "matched zero public bidirectional channels", 0);
+
+		// Height 222: pinned channel excluded and unmatched-pin log annotated.
+		{
+			let mut guard = mock_state.lock().unwrap();
+			guard.height = 222;
+			guard.tip = [0x33; 32];
+		}
+		snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + 2 * SLOT_3H).await;
+		logger.assert_log_contains(
+			"rapid_gossip_sync_server::snapshot",
+			"Configured 1 pinned node(s) matched zero public bidirectional channels (1 pinned channel(s) excluded by UTXO spentness check)",
+			1,
+		);
+
+		clean_test_db().await;
+	}
+
+	#[tokio::test]
+	async fn test_utxo_outage_cached_grace_stale_height_and_down_port() {
+		let schema_sanitizer = SchemaSanitizer::new();
+		let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+		let scid_absent = make_scid(100, 0, 0);
+		let scid_excluded = make_scid(100, 1, 0);
+		let scid_unverified = make_scid(100, 2, 0);
+		let r1 = TEST_BASE_TS;
+		let t_seed = (r1 - 600) as u32;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_absent, 1, 2, 3_000_000, t_seed, t_seed, 10, 11).await;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_excluded, 3, 4, 5_000_000, t_seed, t_seed, 20, 21).await;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_unverified, 5, 6, 1_000_000, t_seed, t_seed, 30, 31).await;
+
+		let client = crate::connect_to_db().await;
+		utxo_store::ensure_utxo_state_table(&client).await;
+		let stale_meta = CheckedMeta {
+			last_checked_at: r1 - 100,
+			last_checked_height: 150,
+			last_checked_tip_hash: [0x01; 32],
+		};
+		utxo_store::upsert_utxo_records(
+			&client,
+			&[
+				(
+					scid_absent,
+					UtxoRecord::Absent {
+						txid: Txid::from_byte_array([1; 32]),
+						first_absent_height: 100,
+						last_refresh_attempt_at: None,
+						meta: stale_meta,
+					},
+				),
+				(
+					scid_excluded,
+					UtxoRecord::Excluded {
+						txid: Txid::from_byte_array([2; 32]),
+						first_absent_height: 100,
+						meta: CheckedMeta {
+							last_checked_at: r1 - 100,
+							last_checked_height: 180,
+							last_checked_tip_hash: [0x01; 32],
+						},
+					},
+				),
+			],
+		)
+		.await;
+
+		// Tip jumps to 500 while /rest/getutxos/ returns 503: stale Absent must NOT cross 72.
+		let mock_state = Arc::new(Mutex::new(MockRestState {
+			genesis: mainnet_genesis(),
+			height: 500,
+			tip: [0x55; 32],
+			blocks: HashMap::new(),
+			unspent_by_txid: HashMap::new(),
+			getutxos_status: Some("503 Service Unavailable"),
+			requests: Vec::new(),
+		}));
+		let endpoint = spawn_stateful_mock(Arc::clone(&mock_state)).await;
+		let pruning_cfg = crate::pruning::PruningConfig {
+			max_channels: Some(2),
+			..crate::pruning::PruningConfig::unbounded()
+		};
+		let utxo_cfg = UtxoCheckConfig { enabled: true, ..UtxoCheckConfig::default() };
+		let cache = cache_sanitizer.cache_path();
+		let scopes = [SLOT_3H, u64::MAX];
+
+		let rep1 = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			pruning_cfg.clone(),
+			snapshot_config::SnapshotConfig::default(),
+			utxo_cfg,
+			endpoint,
+		)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1)
+		.await;
+		assert!(rep1.utxo_check_stats.unwrap().utxo_check_degraded);
+		let g1 = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(), r1);
+		assert!(g1.read_only().channel(scid_absent).is_some());
+		assert!(g1.read_only().channel(scid_excluded).is_none());
+		assert!(g1.read_only().channel(scid_unverified).is_some());
+
+		// Closed port (bitcoind down) preserves cached Excluded and keeps Absent/unverified eligible.
+		let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let closed_port = closed_listener.local_addr().unwrap().port();
+		drop(closed_listener);
+		let dead_ep = RestEndpoint::new("127.0.0.1", closed_port, "/rest/").unwrap();
+		let rep2 = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			pruning_cfg,
+			snapshot_config::SnapshotConfig::default(),
+			utxo_cfg,
+			dead_ep,
+		)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + SLOT_3H)
+		.await;
+		let ustats2 = rep2.utxo_check_stats.unwrap();
+		assert!(ustats2.utxo_check_degraded);
+		assert_eq!(ustats2.utxo_excluded_channels, 1);
+		assert_eq!(ustats2.utxo_absent_grace_channels, 1);
+		assert_eq!(ustats2.utxo_needs_backfill_channels, 1);
+		let g2 = load_graph_from_blob(logger.clone(), &fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(), r1 + SLOT_3H);
+		assert!(g2.read_only().channel(scid_absent).is_some());
+		assert!(g2.read_only().channel(scid_excluded).is_none());
+		assert!(g2.read_only().channel(scid_unverified).is_some());
+
+		clean_test_db().await;
+	}
+
+	#[tokio::test]
+	async fn test_utxo_wrong_genesis_and_mass_spend_breaker() {
+		let schema_sanitizer = SchemaSanitizer::new();
+		let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+		let r1 = TEST_BASE_TS;
+		let t_seed = (r1 - 600) as u32;
+		let client = crate::connect_to_db().await;
+		utxo_store::ensure_utxo_state_table(&client).await;
+		let mut seed_records = Vec::new();
+		for i in 1..=12u32 {
+			let scid = make_scid(100, i, 0);
+			seed_channel_with_updates(
+				&network_graph,
+				logger.clone(),
+				scid,
+				u64::from(i * 2),
+				u64::from(i * 2 + 1),
+				1_000_000,
+				t_seed,
+				t_seed,
+				10,
+				11,
+			)
+			.await;
+			seed_records.push((scid, UtxoRecord::Unchecked { txid: Txid::from_byte_array([i as u8; 32]) }));
+		}
+		utxo_store::upsert_utxo_records(&client, &seed_records).await;
+
+		let mock_state = Arc::new(Mutex::new(MockRestState {
+			genesis: ChainHash::using_genesis_block(Network::Regtest).to_bytes(),
+			height: 200,
+			tip: [0x77; 32],
+			blocks: HashMap::new(),
+			unspent_by_txid: HashMap::new(),
+			getutxos_status: None,
+			requests: Vec::new(),
+		}));
+		let endpoint = spawn_stateful_mock(Arc::clone(&mock_state)).await;
+		let pruning_cfg = crate::pruning::PruningConfig {
+			max_channels: Some(20),
+			..crate::pruning::PruningConfig::unbounded()
+		};
+		let utxo_cfg = UtxoCheckConfig { enabled: true, ..UtxoCheckConfig::default() };
+		let snap = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			pruning_cfg,
+			snapshot_config::SnapshotConfig::default(),
+			utxo_cfg,
+			endpoint,
+		);
+		let cache = cache_sanitizer.cache_path();
+		let scopes = [SLOT_3H, u64::MAX];
+
+		// Wrong genesis aborts before chaininfo or getutxos.
+		let rep_wrong = snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1).await;
+		assert!(rep_wrong.utxo_check_stats.unwrap().utxo_check_degraded);
+		assert_eq!(mock_state.lock().unwrap().requests, vec!["/rest/blockhashbyheight/0.bin".to_string()]);
+
+		// Valid genesis with 12/12 newly absent trips mass-spend breaker.
+		mock_state.lock().unwrap().genesis = mainnet_genesis();
+		mock_state.lock().unwrap().requests.clear();
+		let rep_breaker = snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + SLOT_3H).await;
+		let ustats = rep_breaker.utxo_check_stats.unwrap();
+		assert!(ustats.utxo_check_degraded);
+		assert!(ustats.utxo_mass_spend_breaker_tripped);
+		assert_eq!(ustats.utxo_breaker_observed_absent, 12);
+		assert_eq!(rep_breaker.stats.kept_channels, 12);
+		assert!(!mock_state.lock().unwrap().requests.iter().any(|p| p.contains("/rest/block/")));
+
+		clean_test_db().await;
+	}
+
+	#[tokio::test]
+	async fn test_utxo_excluded_to_unspent_reorg_recovery_reenters_pruned_delta() {
+		let schema_sanitizer = SchemaSanitizer::new();
+		let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+		let scid_big = make_scid(100, 0, 0);
+		let scid_small = make_scid(100, 1, 0);
+		let tx_big = make_tx(21);
+		let tx_small = make_tx(22);
+		let mut unspent = HashMap::new();
+		unspent.insert(tx_big.compute_txid().to_string(), false);
+		unspent.insert(tx_small.compute_txid().to_string(), true);
+
+		let r1 = TEST_BASE_TS;
+		let r2 = r1 + SLOT_3H;
+		let t_seed = (r1 - 600) as u32;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_big, 1, 2, 5_000_000, t_seed, t_seed, 10, 11).await;
+		seed_channel_with_updates(&network_graph, logger.clone(), scid_small, 3, 4, 1_000_000, t_seed, t_seed, 20, 21).await;
+
+		let client = crate::connect_to_db().await;
+		utxo_store::ensure_utxo_state_table(&client).await;
+		utxo_store::upsert_utxo_records(
+			&client,
+			&[
+				(
+					scid_big,
+					UtxoRecord::Excluded {
+						txid: tx_big.compute_txid(),
+						first_absent_height: 150,
+						meta: CheckedMeta {
+							last_checked_at: r1 - 10_000,
+							last_checked_height: 222,
+							last_checked_tip_hash: [0x01; 32],
+						},
+					},
+				),
+				(
+					scid_small,
+					UtxoRecord::Unspent {
+						txid: tx_small.compute_txid(),
+						meta: CheckedMeta {
+							last_checked_at: r1 - 10_000,
+							last_checked_height: 222,
+							last_checked_tip_hash: [0x01; 32],
+						},
+					},
+				),
+			],
+		)
+		.await;
+
+		let mock_state = Arc::new(Mutex::new(MockRestState {
+			genesis: mainnet_genesis(),
+			height: 223,
+			tip: [0x11; 32],
+			blocks: HashMap::new(),
+			unspent_by_txid: unspent,
+			getutxos_status: None,
+			requests: Vec::new(),
+		}));
+		let endpoint = spawn_stateful_mock(Arc::clone(&mock_state)).await;
+		let pruning_cfg = crate::pruning::PruningConfig {
+			max_channels: Some(1),
+			..crate::pruning::PruningConfig::unbounded()
+		};
+		let utxo_cfg = UtxoCheckConfig {
+			enabled: true,
+			recheck_secs: 0,
+			..UtxoCheckConfig::default()
+		};
+		let snap = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			pruning_cfg,
+			snapshot_config::SnapshotConfig::default(),
+			utxo_cfg,
+			endpoint,
+		);
+		let cache = cache_sanitizer.cache_path();
+		let scopes = [SLOT_3H, u64::MAX];
+
+		// Cycle 1: scid_big stays Excluded, so client synced from v2/pruned/0.bin has only scid_small.
+		snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1).await;
+		let client_graph = load_graph_from_blob(
+			logger.clone(),
+			&fs::read(format!("{}/symlinks/v2/pruned/0.bin", cache)).unwrap(),
+			r1,
+		);
+		assert!(client_graph.read_only().channel(scid_big).is_none());
+		assert!(client_graph.read_only().channel(scid_small).is_some());
+
+		// Cycle 2: reorg makes scid_big unspent again; delta v2/pruned/{r1}.bin re-enters scid_big.
+		{
+			let mut guard = mock_state.lock().unwrap();
+			guard.height = 224;
+			guard.tip = [0x22; 32];
+			guard.unspent_by_txid.insert(tx_big.compute_txid().to_string(), true);
+		}
+		let rep2 = snap.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r2).await;
+		assert_eq!(rep2.utxo_check_stats.unwrap().utxo_excluded_channels, 0);
+		let delta_bytes = fs::read(format!("{}/symlinks/v2/pruned/{}.bin", cache, r1)).unwrap();
+		RapidGossipSync::new(&client_graph, logger.clone())
+			.update_network_graph_no_std(&delta_bytes, Some(r2))
+			.unwrap();
+		assert!(client_graph.read_only().channel(scid_big).is_some());
+
+		clean_test_db().await;
+	}
+
+	#[tokio::test]
+	async fn test_utxo_disabled_and_drain_only_skip_sweep_and_table() {
+		let schema_sanitizer = SchemaSanitizer::new();
+		let cache_sanitizer = CacheSanitizer::new(&schema_sanitizer);
+		let logger = Arc::new(TestLogger::new());
+		let network_graph = Arc::new(NetworkGraph::new(Network::Bitcoin, logger.clone()));
+
+		let r1 = TEST_BASE_TS;
+		let t_seed = (r1 - 600) as u32;
+		seed_channel_with_updates(&network_graph, logger.clone(), make_scid(100, 0, 0), 1, 2, 2_000_000, t_seed, t_seed, 10, 11).await;
+
+		let mock_state = Arc::new(Mutex::new(MockRestState {
+			genesis: mainnet_genesis(),
+			height: 200,
+			tip: [0x99; 32],
+			blocks: HashMap::new(),
+			unspent_by_txid: HashMap::new(),
+			getutxos_status: None,
+			requests: Vec::new(),
+		}));
+		let endpoint = spawn_stateful_mock(Arc::clone(&mock_state)).await;
+		let cache = cache_sanitizer.cache_path();
+		let scopes = [SLOT_3H, u64::MAX];
+
+		// 1. Dual-endpoint with check_utxo_spentness=false creates no table and writes no utxo_check_stats.json.
+		let rep_off = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			crate::pruning::PruningConfig { max_channels: Some(1), ..crate::pruning::PruningConfig::unbounded() },
+			snapshot_config::SnapshotConfig::default(),
+			UtxoCheckConfig::default(),
+			endpoint.clone(),
+		)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1)
+		.await;
+		assert!(rep_off.utxo_check_stats.is_none());
+		let client = crate::connect_to_db().await;
+		assert!(!utxo_store::utxo_state_table_exists(&client).await);
+		assert!(!std::path::Path::new(&format!("{}/symlinks/{}", cache, UTXO_CHECK_STATS_FILENAME)).exists());
+		assert!(mock_state.lock().unwrap().requests.is_empty());
+
+		// 2. Drain-only cycle with check_utxo_spentness=true still skips sweep and table creation.
+		client
+			.execute(
+				"UPDATE rgs_pruning_meta SET pruning_active = false, legacy_v2_drain_at = $1 WHERE id = 1",
+				&[&(r1 as i64)],
+			)
+			.await
+			.unwrap();
+		let rep_drain = Snapshotter::with_utxo_check_endpoint(
+			network_graph.clone(),
+			logger.clone(),
+			crate::pruning::PruningConfig::unbounded(),
+			snapshot_config::SnapshotConfig::default(),
+			UtxoCheckConfig { enabled: true, ..UtxoCheckConfig::default() },
+			endpoint,
+		)
+		.generate_snapshots_at(SLOT_3H, SLOT_3H, &scopes, &cache, Some(10), r1 + SLOT_3H)
+		.await;
+		assert!(rep_drain.stats.drain_active);
+		assert!(!rep_drain.stats.dual_endpoints);
+		assert!(rep_drain.utxo_check_stats.is_none());
+		assert!(!utxo_store::utxo_state_table_exists(&client).await);
+		assert!(!std::path::Path::new(&format!("{}/symlinks/{}", cache, UTXO_CHECK_STATS_FILENAME)).exists());
+		assert!(mock_state.lock().unwrap().requests.is_empty());
+
+		clean_test_db().await;
+	}
+}

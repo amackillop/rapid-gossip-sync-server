@@ -36,6 +36,7 @@ use crate::serialization::{MutatedNodeProperties, NodeSerializationStrategy, Ser
 use crate::snapshot::Snapshotter;
 use crate::snapshot_config::SnapshotConfig;
 use crate::types::{RGSSLogger, GossipMessage};
+use crate::utxo_check::UtxoCheckConfig;
 
 mod downloader;
 mod tracking;
@@ -69,6 +70,7 @@ pub struct RapidSyncProcessor<L: Deref> where L::Target: Logger {
 	logger: L,
 	pruning_config: PruningConfig,
 	snapshot_config: SnapshotConfig,
+	utxo_check_config: UtxoCheckConfig,
 }
 
 pub struct SerializedResponse {
@@ -92,7 +94,9 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 			.unwrap_or_else(|err| panic!("Invalid pruning configuration: {}", err));
 		let snapshot_config = SnapshotConfig::from_env()
 			.unwrap_or_else(|err| panic!("Invalid snapshot configuration: {}", err));
-		Self::with_config(logger, pruning_config, snapshot_config)
+		let utxo_check_config = UtxoCheckConfig::from_env()
+			.unwrap_or_else(|err| panic!("Invalid UTXO check configuration: {}", err));
+		Self::with_utxo_check_config(logger, pruning_config, snapshot_config, utxo_check_config)
 	}
 
 	pub fn with_config(
@@ -100,18 +104,42 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 		pruning_config: PruningConfig,
 		snapshot_config: SnapshotConfig,
 	) -> Self {
+		Self::with_utxo_check_config(
+			logger,
+			pruning_config,
+			snapshot_config,
+			UtxoCheckConfig::default(),
+		)
+	}
+
+	pub fn with_utxo_check_config(
+		logger: L,
+		pruning_config: PruningConfig,
+		snapshot_config: SnapshotConfig,
+		utxo_check_config: UtxoCheckConfig,
+	) -> Self {
 		pruning_config
 			.validate()
 			.unwrap_or_else(|err| panic!("Invalid pruning configuration: {}", err));
 		snapshot_config
 			.validate()
 			.unwrap_or_else(|err| panic!("Invalid snapshot configuration: {}", err));
+		utxo_check_config
+			.validate()
+			.unwrap_or_else(|err| panic!("Invalid UTXO check configuration: {}", err));
 		if !pruning_config.is_active() && !pruning_config.pinned_nodes.is_empty() {
 			log_warn!(
 				logger,
 				"{} specifies {} node(s), but snapshot pruning is inactive (no max_channels, max_nodes, or min_capacity_sats limit configured)",
 				pruning::ENV_PINNED_NODES,
 				pruning_config.pinned_nodes.len()
+			);
+		}
+		if utxo_check_config.enabled && !pruning_config.is_active() {
+			log_warn!(
+				logger,
+				"{} is enabled, but snapshot pruning is inactive (no max_channels, max_nodes, or min_capacity_sats limit configured)",
+				utxo_check::ENV_CHECK_UTXO_SPENTNESS
 			);
 		}
 		let network = config::network();
@@ -135,6 +163,7 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 			logger,
 			pruning_config,
 			snapshot_config,
+			utxo_check_config,
 		}
 	}
 
@@ -147,6 +176,14 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 			self.snapshot_config.symlink_granularity_interval,
 			self.snapshot_config.enable_v1,
 			self.snapshot_config.bound_symlinks_to_scope
+		);
+		log_info!(
+			self.logger,
+			"UTXO spentness check: enabled={} recheck_secs={} exclusion_delay_blocks={} max_new_absent_pct={}",
+			self.utxo_check_config.enabled,
+			self.utxo_check_config.recheck_secs,
+			self.utxo_check_config.exclusion_delay_blocks,
+			self.utxo_check_config.max_new_absent_pct
 		);
 		snapshot::recover_interrupted_swap(&config::cache_path(), &self.logger);
 
@@ -227,11 +264,12 @@ impl<L: Deref + Clone + Send + Sync + 'static> RapidSyncProcessor<L> where L::Ta
 		}
 
 		// start the gossip snapshotting service
-		Snapshotter::with_config(
+		Snapshotter::with_utxo_check_config(
 			Arc::clone(&self.network_graph),
 			self.logger.clone(),
 			self.pruning_config.clone(),
 			self.snapshot_config,
+			self.utxo_check_config,
 		)
 		.snapshot_gossip()
 		.await;
