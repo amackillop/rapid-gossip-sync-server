@@ -51,6 +51,7 @@ mod verifier;
 pub mod pruning;
 pub mod snapshot_config;
 pub mod types;
+pub mod utxo_check;
 
 #[cfg(test)]
 mod tests;
