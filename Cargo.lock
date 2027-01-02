@@ -776,6 +776,7 @@ dependencies = [
  "lightning-block-sync",
  "lightning-net-tokio",
  "lightning-rapid-gossip-sync",
+ "serde_json",
  "tokio",
  "tokio-postgres",
 ]

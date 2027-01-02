@@ -46,6 +46,7 @@ mod serialization;
 mod snapshot;
 mod config;
 mod hex_utils;
+mod utxo_http;
 mod verifier;
 
 pub mod pruning;
