@@ -220,7 +220,7 @@ impl RestHttpClient {
 	}
 
 	#[cfg(test)]
-	fn with_timeouts(
+	pub(crate) fn with_timeouts(
 		endpoint: RestEndpoint,
 		metadata_timeout: Duration,
 		block_timeout: Duration,

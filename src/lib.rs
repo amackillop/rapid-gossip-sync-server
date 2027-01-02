@@ -47,6 +47,7 @@ mod snapshot;
 mod config;
 mod hex_utils;
 mod utxo_http;
+mod utxo_store;
 mod verifier;
 
 pub mod pruning;
